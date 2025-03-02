@@ -268,6 +268,43 @@ def final_test(data_loader, model, device, file, amp_autocast, ds=True, no_amp=F
 
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 
+def parse_line_simple(line):
+    """
+    return: (video_id, features_array, label, chunk_nb, split_nb)
+    """
+    import re
+
+    try:
+        match = re.search(r'(.*?)\s+\[(.*?)\]\s+(\S+)\s+(\S+)\s+(\S+)', line)
+        
+        if not match:
+            print(f"Format error: {line}")
+            return None
+
+        video_id = match.group(1).strip()
+        data_str = match.group(2).strip()
+        label = match.group(3)
+        chunk_nb = match.group(4)
+        split_nb = match.group(5)
+
+        try:
+            features = np.array([float(x.strip()) for x in data_str.split(',') if x.strip()], 
+                               dtype=np.float32)
+                               
+            if features.size == 0:
+                print(f"Empty feature: {data_str}")
+                return None
+        except Exception as e:
+            print(f"Error when parsing feature: {str(e)}")
+            print(f"The string is: '{data_str}'")
+            return None
+            
+        return video_id, features, label, chunk_nb, split_nb
+
+    except Exception as e:
+        print(f"Error when parsing line: {str(e)}")
+        print(f"The line is: {line}")
+        return None
 
 def merge(eval_path, num_tasks):
     dict_feats = {}
@@ -278,23 +315,34 @@ def merge(eval_path, num_tasks):
     for x in range(num_tasks):
         file = os.path.join(eval_path, str(x) + '.txt')
         lines = open(file, 'r').readlines()[1:]
+        line_id = 1
         for line in lines:
             line = line.strip()
-            name = line.split('[')[0]
-            label = line.split(']')[1].split(' ')[1]
-            chunk_nb = line.split(']')[1].split(' ')[2]
-            split_nb = line.split(']')[1].split(' ')[3]
-            data = np.fromstring(line.split('[')[1].split(']')[0], dtype=np.float32, sep=',')
+            if not line:
+                continue
+
+            result = parse_line_simple(line)
+            if result is None:
+                print(f"Parsing line error: {line_id}")
+                continue
+
+            name, data, label, chunk_nb, split_nb = result
+
             data = softmax(data)
-            if not name in dict_feats:
+
+            if name not in dict_feats:
                 dict_feats[name] = []
                 dict_label[name] = 0
                 dict_pos[name] = []
-            if chunk_nb + split_nb in dict_pos[name]:
+
+            pos_key = chunk_nb + split_nb
+            if pos_key in dict_pos[name]:
                 continue
+
             dict_feats[name].append(data)
-            dict_pos[name].append(chunk_nb + split_nb)
+            dict_pos[name].append(pos_key)
             dict_label[name] = label
+            line_id += 1
     print("Computing final results")
 
     input_lst = []
