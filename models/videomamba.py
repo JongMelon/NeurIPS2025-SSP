@@ -20,6 +20,8 @@ import math
 
 from mamba_ssm.modules.mamba_simple import Mamba
 
+from .adapter import Adapter
+
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
 except ImportError:
@@ -36,7 +38,7 @@ _MODELS = {
 
 class Block(nn.Module):
     def __init__(
-        self, dim, mixer_cls, norm_cls=nn.LayerNorm, fused_add_norm=False, residual_in_fp32=False,drop_path=0.,
+        self, dim, mixer_cls, norm_cls=nn.LayerNorm, fused_add_norm=False, residual_in_fp32=False, drop_path=0., tuning_config=None
     ):
         """
         Simple block wrapping a mixer class with LayerNorm/RMSNorm and residual connection"
@@ -53,6 +55,7 @@ class Block(nn.Module):
         super().__init__()
         self.residual_in_fp32 = residual_in_fp32
         self.fused_add_norm = fused_add_norm
+        self.tuning_config = tuning_config
         self.mixer = mixer_cls(dim)
         self.norm = norm_cls(dim)
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
@@ -61,6 +64,14 @@ class Block(nn.Module):
             assert isinstance(
                 self.norm, (nn.LayerNorm, RMSNorm)
             ), "Only LayerNorm and RMSNorm are supported for fused_add_norm"
+
+        if self.tuning_config.ffn_adapt:
+            self.adaptmlp = Adapter(d_model=dim,
+                                    dropout=self.tuning_config.ffn_drop, bottleneck=self.tuning_config.ffn_num,
+                                    init_option=self.tuning_config.ffn_adapter_init_option,
+                                    adapter_scalar=self.tuning_config.ffn_adapter_scalar,
+                                    adapter_layernorm_option=self.tuning_config.ffn_adapter_layernorm_option
+                                    )
 
     def forward(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
@@ -92,6 +103,10 @@ class Block(nn.Module):
             hidden_states = checkpoint.checkpoint(self.mixer, hidden_states, inference_params)
         else:
             hidden_states = self.mixer(hidden_states, inference_params=inference_params)
+
+        if self.tuning_config.ffn_adapt:
+            hidden_states = self.adaptmlp(hidden_states, add_residual=True)
+
         return hidden_states, residual
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
@@ -110,6 +125,7 @@ def create_block(
     bimamba=True,
     device=None,
     dtype=None,
+    tuning_config=None,
 ):
     factory_kwargs = {"device": device, "dtype": dtype}
     if ssm_cfg is None:
@@ -117,12 +133,13 @@ def create_block(
     mixer_cls = partial(Mamba, layer_idx=layer_idx, bimamba=bimamba, **ssm_cfg, **factory_kwargs)
     norm_cls = partial(nn.LayerNorm if not rms_norm else RMSNorm, eps=norm_epsilon)
     block = Block(
-        d_model,
-        mixer_cls,
+        dim=d_model,
+        mixer_cls=mixer_cls,
         norm_cls=norm_cls,
         drop_path=drop_path,
         fused_add_norm=fused_add_norm,
         residual_in_fp32=residual_in_fp32,
+        tuning_config=tuning_config,
     )
     block.layer_idx = layer_idx
     return block
@@ -235,6 +252,7 @@ class VisionMamba(nn.Module):
         self.fused_add_norm = fused_add_norm
         self.use_checkpoint = use_checkpoint
         self.checkpoint_num = checkpoint_num
+        self.tuning_config = tuning_config
         print(f'Use checkpoint: {use_checkpoint}')
         print(f'Checkpoint number: {checkpoint_num}')
 
@@ -273,6 +291,7 @@ class VisionMamba(nn.Module):
                     layer_idx=i,
                     bimamba=bimamba,
                     drop_path=inter_dpr[i],
+                    tuning_config=self.tuning_config,
                     **factory_kwargs,
                 )
                 for i in range(depth)
@@ -295,6 +314,50 @@ class VisionMamba(nn.Module):
                 **(initializer_cfg if initializer_cfg is not None else {}),
             )
         )
+
+        if self.tuning_config.svp_on:
+            self.init_svp(depth)
+
+
+    def init_svp(self, depth):
+        self.prompt_dropout = nn.Dropout(self.tuning_config.svp_drop)
+
+        shared_cnt = depth // self.tuning_config.svp_shared_layers
+        self.prompt_scale = nn.Parameter(torch.zeros([depth, self.embed_dim]))
+        self.prompt_shared_scale = nn.Parameter(torch.zeros([shared_cnt, self.embed_dim]))
+        self.prompt_generator_shared = nn.ModuleList(
+            nn.Sequential(
+                nn.Linear(self.embed_dim, self.embed_dim),
+                nn.SiLU(),
+            )
+            for _ in range(shared_cnt)
+        )
+        self.prompt_generator = nn.ModuleList(
+            nn.Sequential(
+                nn.Linear(self.embed_dim, 64),
+                nn.Linear(64, self.embed_dim),
+                nn.SiLU(),
+            )
+            for _ in range(depth)
+        )
+
+    def incorporate_svp_prompt(self, hidden_states, token_position, current_depth):
+
+        result = hidden_states.clone()
+
+        shared_idx = current_depth // self.tuning_config.svp_shared_layers
+        shared_prompt = self.prompt_dropout(
+            self.prompt_generator_shared[shared_idx](hidden_states[:, :token_position, :])) * self.prompt_shared_scale[shared_idx]
+
+        head_prompt = self.prompt_dropout(
+            self.prompt_generator[current_depth](hidden_states[:, :token_position, :])) * self.prompt_scale[current_depth]
+        result[:, :token_position, :] = hidden_states[:, :token_position, :] + head_prompt + shared_prompt
+
+        tail_prompt = self.prompt_dropout(
+            self.prompt_generator[current_depth](hidden_states[:, token_position + 1:, :])) * self.prompt_scale[current_depth]
+        result[:, token_position + 1:, :] = hidden_states[:, token_position + 1:, :] + tail_prompt + shared_prompt
+
+        return result
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
         return {
@@ -332,10 +395,15 @@ class VisionMamba(nn.Module):
 
         x = self.pos_drop(x)
 
+        token_position = 1
+
         # mamba impl
         residual = None
         hidden_states = x
         for idx, layer in enumerate(self.layers):
+
+            if self.tuning_config.svp_on:
+                hidden_states = self.incorporate_svp_prompt(hidden_states, token_position, idx)
             if self.use_checkpoint and idx < self.checkpoint_num:
                 hidden_states, residual = layer(
                     hidden_states, residual, inference_params=inference_params,

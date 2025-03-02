@@ -215,13 +215,16 @@ def get_args():
     parser.add_argument('--bf16', default=False, action='store_true')
 
     # AdaptFormer related parameters
-    parser.add_argument('--ffn_adapt', default=False, action='store_true', help='whether activate AdaptFormer')
+    parser.add_argument('--ffn_adapt', default=False, action='store_true', help='whether activate FFN Adapter')
     parser.add_argument('--ffn_num', default=64, type=int, help='bottleneck middle dimension')
+    parser.add_argument('--ffn_drop', default=0.0, type=float, help='dropout rate in FFN Adapter')
 
     parser.add_argument('--vpt', default=False, action='store_true', help='whether activate VPT')
     parser.add_argument('--vpt_num', default=1, type=int, help='number of VPT prompts')
 
     parser.add_argument('--svp', default=False, action='store_true', help='whether activate SVP')
+    parser.add_argument('--svp_shared_layers', default=8, type=int, help='number of shared layers in SVP')
+    parser.add_argument('--svp_drop', default=0.0, type=float, help='dropout rate in SVP')
 
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
@@ -344,17 +347,21 @@ def main(args, ds_init):
 
     # fine-tuning configs
     tuning_config = EasyDict(
-        # AdaptFormer
+        # FFN Adapter related
         ffn_adapt=args.ffn_adapt,
-        ffn_option="parallel",
+        ffn_option="sequential",
         ffn_adapter_layernorm_option="none",
         ffn_adapter_init_option="lora",
         ffn_adapter_scalar="0.1",
         ffn_num=args.ffn_num,
-        d_model=768,
+        ffn_drop=args.ffn_drop,
         # VPT related
         vpt_on=args.vpt,
         vpt_num=args.vpt_num,
+        # SVP related
+        svp_on=args.svp,
+        svp_shared_layers=args.svp_shared_layers,
+        svp_drop=args.svp_drop,
     )
 
     if 'deit' in args.model:
@@ -408,7 +415,7 @@ def main(args, ds_init):
     missing_keys = []
 
     if args.finetune and not args.eval:
-        checkpoint = torch.load(args.finetune, map_location='cpu')
+        checkpoint = torch.load(args.finetune, map_location='cpu', weights_only=False)
 
         print("Load pre-trained checkpoint from: %s" % args.finetune)
         checkpoint_model = None
