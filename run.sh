@@ -9,15 +9,18 @@ echo "Using port: $PORT"
 data_path="/data/dataset/zhukai/HMDB51"
 dataset="HMDB51"
 
-# declare -a tuning_configs=("ffn_adapt" "vpt" "fulltune")
+# declare -a tuning_configs=("ffn_adapt" "vpt" "fulltune" "svp")
 # declare -a tuning_configs=("ffn_adapt")
-declare -a tuning_configs=("fulltune")
+declare -a tuning_configs=("vfpt")
 
 for tuning_config in "${tuning_configs[@]}"
 do
 
     output_dir="/data/ckpt/zhukai/VideoMamba-PEFT/output/output-ViM-$tuning_config-$dataset"
     log_dir="/data/ckpt/zhukai/VideoMamba-PEFT/logs/logs-ViM-$tuning_config-$dataset"
+
+    run_time_log_dir="${log_dir}/run_time_logs-ViM-${tuning_config-$dataset}.log"
+    mkdir -p $log_dir
 
     python3 -m torch.distributed.run \
         --nproc_per_node=$TOTAL_NUM_GPUS \
@@ -55,5 +58,8 @@ do
         --bf16 \
         --$tuning_config \
         --vpt_num 2 \
+    > "${run_time_log_dir}" 2>&1
+
+    echo "Finished running $tuning_config on $dataset, runtime logs are saved in $run_time_log_dir"
 
 done
