@@ -22,6 +22,8 @@ from mamba_ssm.modules.mamba_simple import Mamba
 
 from .adapter import Adapter
 
+from .FNet import FNetBlock
+
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
 except ImportError:
@@ -38,7 +40,8 @@ _MODELS = {
 
 class Block(nn.Module):
     def __init__(
-        self, dim, mixer_cls, norm_cls=nn.LayerNorm, fused_add_norm=False, residual_in_fp32=False, drop_path=0., tuning_config=None
+        self, dim, mixer_cls, norm_cls=nn.LayerNorm, fused_add_norm=False, 
+        residual_in_fp32=False, drop_path=0., tuning_config=None
     ):
         """
         Simple block wrapping a mixer class with LayerNorm/RMSNorm and residual connection"
@@ -72,8 +75,12 @@ class Block(nn.Module):
                                     adapter_scalar=self.tuning_config.ffn_adapter_scalar,
                                     adapter_layernorm_option=self.tuning_config.ffn_adapter_layernorm_option
                                     )
+        elif self.tuning_config.joint_adapt:
+            self.T_Adapter = Adapter(d_model=dim)
+            self.S_Adapter = Adapter(d_model=dim)
+            self.MLP_Adapter = Adapter(d_model=dim)
 
-    def forward(
+    def forward_features(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
         use_checkpoint=False
     ):
@@ -104,8 +111,46 @@ class Block(nn.Module):
         else:
             hidden_states = self.mixer(hidden_states, inference_params=inference_params)
 
-        if self.tuning_config.ffn_adapt:
-            hidden_states = self.adaptmlp(hidden_states, add_residual=True)
+        return hidden_states, residual
+
+    def forward(
+        self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
+        use_checkpoint=False, t_dim=8, token_position=1
+    ):
+        if not self.tuning_config.joint_adapt:
+            hidden_states, residual = self.forward_features(
+                hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint
+            )
+            if self.tuning_config.ffn_adapt:
+                hidden_states = self.adaptmlp(hidden_states, add_residual=True)
+        else:
+            B = hidden_states.shape[0]
+            # T-Adapter
+            hidden_states = torch.cat((hidden_states[:, :token_position, :], 
+                                       rearrange(hidden_states[:, token_position:, :], 'b (t n) d -> b (n t) d', b=B, t=t_dim)), 
+                                       dim=1)
+            if residual is not None:
+                residual = torch.cat((residual[:, :token_position, :],
+                                        rearrange(residual[:, token_position:, :], 'b (t n) d -> b (n t) d', b=B, t=t_dim)),
+                                        dim=1)
+            hidden_states, residual = self.forward_features(
+                hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint
+            )
+            hidden_states = self.T_Adapter(hidden_states, add_residual=False)
+            # S-Adapter
+            hidden_states = torch.cat((hidden_states[:, :token_position, :],
+                                        rearrange(hidden_states[:, token_position:, :], 'b (n t) d -> b (t n) d', b=B, t=t_dim)),
+                                        dim=1)
+            if residual is not None:
+                residual = torch.cat((residual[:, :token_position, :],
+                                        rearrange(residual[:, token_position:, :], 'b (n t) d -> b (t n) d', b=B, t=t_dim)),
+                                        dim=1)
+            hidden_states, residual = self.forward_features(
+                hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint
+            )
+            hidden_states = self.S_Adapter(hidden_states, add_residual=False)
+            # MLP-Adapter
+            hidden_states = self.MLP_Adapter(hidden_states, add_residual=True)
 
         return hidden_states, residual
 
@@ -253,6 +298,9 @@ class VisionMamba(nn.Module):
         self.use_checkpoint = use_checkpoint
         self.checkpoint_num = checkpoint_num
         self.tuning_config = tuning_config
+        self.depth = depth
+        if self.tuning_config.joint_adapt:
+            self.depth = depth // 2
         print(f'Use checkpoint: {use_checkpoint}')
         print(f'Checkpoint number: {checkpoint_num}')
 
@@ -275,7 +323,7 @@ class VisionMamba(nn.Module):
         self.head_drop = nn.Dropout(fc_drop_rate) if fc_drop_rate > 0 else nn.Identity()
         self.head = nn.Linear(self.num_features, num_classes) if num_classes > 0 else nn.Identity()
 
-        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, self.depth)]  # stochastic depth decay rule
         inter_dpr = [0.0] + dpr
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0. else nn.Identity()
         # mamba blocks
@@ -294,7 +342,7 @@ class VisionMamba(nn.Module):
                     tuning_config=self.tuning_config,
                     **factory_kwargs,
                 )
-                for i in range(depth)
+                for i in range(self.depth)
             ]
         )
         
@@ -310,14 +358,37 @@ class VisionMamba(nn.Module):
         self.apply(
             partial(
                 _init_weights,
-                n_layer=depth,
+                n_layer=self.depth,
                 **(initializer_cfg if initializer_cfg is not None else {}),
             )
         )
 
         if self.tuning_config.svp_on:
-            self.init_svp(depth)
+            self.init_svp(self.depth)
+        elif self.tuning_config.vpt_on:
+            self.init_vpt(self.depth)
+        elif self.tuning_config.vfpt_on:
+            self.init_vfpt(self.depth)
 
+
+    def init_vpt(self, depth):
+        assert self.tuning_config.vpt_num > 0, self.tuning_config.vpt_num
+        # properly registered
+        self.vpt_embeddings = nn.ParameterList(  # batch, num_prompt, embed_dim
+            [nn.Parameter(torch.empty(1, self.tuning_config.vpt_num, self.embed_dim)) for _ in
+                range(depth)])
+        for eee in self.vpt_embeddings:
+            torch.nn.init.xavier_uniform_(eee.data)
+
+    def init_vfpt(self, depth):
+        assert self.tuning_config.vfpt_p_num > 0 and self.tuning_config.vfpt_p_num >= self.tuning_config.vfpt_f_num
+        # properly registered
+        self.vfpt_embeddings = nn.ParameterList(  # batch, num_prompt, embed_dim
+            [nn.Parameter(torch.empty(1, self.tuning_config.vfpt_p_num, self.embed_dim)) for _ in
+                range(depth)])
+        self.FT = FNetBlock()
+        for eee in self.vfpt_embeddings:
+            torch.nn.init.xavier_uniform_(eee.data)
 
     def init_svp(self, depth):
         self.prompt_dropout = nn.Dropout(self.tuning_config.svp_drop)
@@ -404,6 +475,20 @@ class VisionMamba(nn.Module):
 
             if self.tuning_config.svp_on:
                 hidden_states = self.incorporate_svp_prompt(hidden_states, token_position, idx)
+            elif self.tuning_config.vpt_on:
+                vpt_eee = self.vpt_embeddings[idx].expand(B, -1, -1)
+                hidden_states = torch.cat([vpt_eee, hidden_states], dim=1)
+                if residual is not None:
+                    residual = torch.cat([vpt_eee, residual], dim=1)
+            elif self.tuning_config.vfpt_on:
+                if self.tuning_config.vfpt_f_num !=  self.tuning_config.vfpt_p_num:
+                    deep_prompt_emb = (self.vfpt_embeddings[idx].expand(B, -1, -1))[:, self.tuning_config.vfpt_f_num:, :]
+                deep_prompt_fourier_emb = (self.vfpt_embeddings[idx].expand(B, -1, -1))[:, :self.tuning_config.vfpt_f_num, :]
+                hidden_states = torch.cat([self.FT(deep_prompt_fourier_emb), deep_prompt_emb, hidden_states], dim=1)
+                if residual is not None:
+                    residual = torch.cat([self.FT(deep_prompt_fourier_emb), deep_prompt_emb, residual], dim=1)
+
+
             if self.use_checkpoint and idx < self.checkpoint_num:
                 hidden_states, residual = layer(
                     hidden_states, residual, inference_params=inference_params,
@@ -413,6 +498,16 @@ class VisionMamba(nn.Module):
                 hidden_states, residual = layer(
                     hidden_states, residual, inference_params=inference_params
                 )
+
+            if self.tuning_config.vpt_on:
+                hidden_states = hidden_states[:, self.tuning_config.vpt_num:, :]
+                if residual is not None:
+                    residual = residual[:, self.tuning_config.vpt_num:, :]
+            elif self.tuning_config.vfpt_on:
+                hidden_states = hidden_states[:, self.tuning_config.vfpt_p_num:, :]
+                if residual is not None:
+                    residual = residual[:, self.tuning_config.vfpt_p_num:, :]
+
 
         if not self.fused_add_norm:
             if residual is None:

@@ -13,7 +13,7 @@ class Adapter(nn.Module):
                  d_model=192,
                  bottleneck=64,
                  dropout=0.0,
-                 init_option="bert",
+                 init_option="lora",
                  adapter_scalar="1.0",
                  adapter_layernorm_option="in"):
         super().__init__()

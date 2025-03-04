@@ -226,6 +226,12 @@ def get_args():
     parser.add_argument('--svp_shared_layers', default=8, type=int, help='number of shared layers in SVP')
     parser.add_argument('--svp_drop', default=0.0, type=float, help='dropout rate in SVP')
 
+    parser.add_argument('--joint_adapt', default=False, action='store_true', help='whether activate Joint Adapter')
+
+    parser.add_argument('--vfpt', default=False, action='store_true', help='whether activate VFPT')
+    parser.add_argument('--vfpt_p_num', default=4, type=int, help='number of VFPT prompts')
+    parser.add_argument('--vfpt_f_num', default=2, type=int, help='number of VFPT fourier prompts')
+
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
                                                                                 '(for Jx provided IN-21K pretrain')
@@ -362,6 +368,12 @@ def main(args, ds_init):
         svp_on=args.svp,
         svp_shared_layers=args.svp_shared_layers,
         svp_drop=args.svp_drop,
+        # Joint Adapter related
+        joint_adapt=args.joint_adapt,
+        # VFPT related
+        vfpt_on=args.vfpt,
+        vfpt_p_num=args.vfpt_p_num,
+        vfpt_f_num=args.vfpt_f_num,
     )
 
     if 'deit' in args.model:
