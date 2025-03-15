@@ -24,6 +24,10 @@ from .adapter import Adapter
 
 from .FNet import FNetBlock
 
+from .STOP import TemporalPrompt_3
+
+from .Ours import PromptAttention
+
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
 except ImportError:
@@ -299,6 +303,7 @@ class VisionMamba(nn.Module):
         self.checkpoint_num = checkpoint_num
         self.tuning_config = tuning_config
         self.depth = depth
+        self.num_frames = num_frames
         if self.tuning_config.joint_adapt:
             self.depth = depth // 2
         print(f'Use checkpoint: {use_checkpoint}')
@@ -309,7 +314,7 @@ class VisionMamba(nn.Module):
         self.d_model = self.num_features = self.embed_dim = embed_dim  # num_features for consistency with other models
 
         self.patch_embed = PatchEmbed(
-            img_size=img_size, patch_size=patch_size, 
+            img_size=img_size, patch_size=patch_size,
             kernel_size=kernel_size,
             in_chans=channels, embed_dim=embed_dim
         )
@@ -369,6 +374,28 @@ class VisionMamba(nn.Module):
             self.init_vpt(self.depth)
         elif self.tuning_config.vfpt_on:
             self.init_vfpt(self.depth)
+        elif self.tuning_config.stop_on or self.tuning_config.stop_inter:
+            self.stop = TemporalPrompt_3(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
+
+            if self.tuning_config.stop_inter:
+                self.stop_inter_params = nn.ParameterList(
+                    [
+                        nn.Parameter(torch.empty(1, 1, 8, self.embed_dim)) for _ in range(self.num_frames)
+                    ]
+                )
+
+                for param in self.stop_inter_params:
+                    torch.nn.init.xavier_uniform_(param.data)
+        elif self.tuning_config.ours:
+            self.prompt_tokens_list = nn.ParameterList(
+                [nn.Parameter(torch.empty(1, self.num_frames, self.embed_dim)) for _ in range(self.depth)]
+            )
+            for token in self.prompt_tokens_list:
+                torch.nn.init.xavier_uniform_(token.data)
+
+            self.prompt_attentions = nn.ModuleList(
+                [PromptAttention(self.embed_dim) for _ in range(self.depth // 32)]
+            )
 
 
     def init_vpt(self, depth):
@@ -439,7 +466,7 @@ class VisionMamba(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self):
         return {"pos_embed", "cls_token", "temporal_pos_embedding"}
-    
+
     def get_num_layers(self):
         return len(self.layers)
 
@@ -448,20 +475,53 @@ class VisionMamba(nn.Module):
         _load_weights(self, checkpoint_path, prefix)
 
     def forward_features(self, x, inference_params=None):
+        if self.tuning_config.stop_on or self.tuning_config.stop_inter:
+            x = rearrange(x, 'b c t h w -> b t c h w')
+            x = self.stop(x)
+            x = rearrange(x, 'b t c h w -> b c t h w')
         x = self.patch_embed(x)
         B, C, T, H, W = x.shape
         x = x.permute(0, 2, 3, 4, 1).reshape(B * T, H * W, C)
 
         cls_token = self.cls_token.expand(x.shape[0], -1, -1)  # stole cls_tokens impl from Phil Wang, thanks
-        x = torch.cat((cls_token, x), dim=1)
+        x = torch.cat((cls_token, x), dim=1) # (B * T, N + 1, C)
         x = x + self.pos_embed
+
+        N = H * W
+
+        if self.tuning_config.stop_inter:
+            x = rearrange(x, '(b t) n m -> b t n m', b=B, t=T)
+
+            temporal_prompts = []
+
+            for frame_idx in range(self.num_frames - 1):
+                temporal_prompt = self.stop.get_inter_frame_prompt(x[:, frame_idx : frame_idx + 2, :, :], frame_idx)
+                temporal_prompt = rearrange(temporal_prompt, 't b m d -> b t m d')
+                temporal_prompt = temporal_prompt + self.stop_inter_params[frame_idx].expand(B, -1, -1, -1)
+                temporal_prompts.append(temporal_prompt)
+
+            temporal_prompts.append(temporal_prompts[-1])
+
+            temporal_prompts_tensor = torch.stack(temporal_prompts, dim=1) # B T p n m
+            temporal_prompts_tensor = temporal_prompts_tensor.squeeze(2)
+            temporal_prompts_tensor = rearrange(temporal_prompts_tensor, 'b t n m -> (b t) n m', b=B, t=T)
+            x = rearrange(x, 'b t n m -> (b t) n m', b=B, t=T)
+            x = torch.cat([x, temporal_prompts_tensor], dim=1)
 
         # temporal pos
         cls_tokens = x[:B, :1, :]
-        x = x[:, 1:]
+        x = x[:, 1:] # remove cls token, (B * T, N, C)
         x = rearrange(x, '(b t) n m -> (b n) t m', b=B, t=T)
         x = x + self.temporal_pos_embedding
         x = rearrange(x, '(b n) t m -> b (t n) m', b=B, t=T)
+
+        if self.tuning_config.ours:
+            prompt_tokens = self.prompt_tokens_list[0].expand(B, -1, -1) # B T D
+            x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
+
+            x_with_prompts = torch.cat([x_reshaped, prompt_tokens.unsqueeze(2)], dim=2)
+            x = rearrange(x_with_prompts, 'b t n d -> b (t n) d')
+
         x = torch.cat((cls_tokens, x), dim=1)
 
         x = self.pos_drop(x)
@@ -487,7 +547,23 @@ class VisionMamba(nn.Module):
                 hidden_states = torch.cat([self.FT(deep_prompt_fourier_emb), deep_prompt_emb, hidden_states], dim=1)
                 if residual is not None:
                     residual = torch.cat([self.FT(deep_prompt_fourier_emb), deep_prompt_emb, residual], dim=1)
+            elif self.tuning_config.ours:
+                last_tokens = hidden_states[:, 1:, :]
+                last_tokens = rearrange(last_tokens, 'b (t n) d -> b t n d', t=T)
 
+                orig_last_tokens = last_tokens[:, :, N - 1, :] # B T D
+                processed_tokens = self.prompt_attentions[idx // 32](orig_last_tokens)
+                prompt_tokens = self.prompt_tokens_list[idx].expand(B, -1, -1)
+
+                if idx == 0:
+                    updated_prompts = prompt_tokens
+                else:
+                    updated_prompts = prompt_tokens + processed_tokens
+
+                hidden_reshaped = rearrange(hidden_states[:, 1:, :], 'b (t n) d -> b t n d', t=T)
+                hidden_reshaped[:, :, -1, :] = updated_prompts
+                hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
+                hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
 
             if self.use_checkpoint and idx < self.checkpoint_num:
                 hidden_states, residual = layer(

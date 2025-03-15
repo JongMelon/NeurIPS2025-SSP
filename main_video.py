@@ -232,6 +232,11 @@ def get_args():
     parser.add_argument('--vfpt_p_num', default=4, type=int, help='number of VFPT prompts')
     parser.add_argument('--vfpt_f_num', default=2, type=int, help='number of VFPT fourier prompts')
 
+    parser.add_argument('--stop', default=False, action='store_true', help='whether activate STOP')
+    parser.add_argument('--stop_inter', default=False, action='store_true', help='whether activate STOP with inter frame prompts')
+
+    parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
+
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
                                                                                 '(for Jx provided IN-21K pretrain')
@@ -374,6 +379,11 @@ def main(args, ds_init):
         vfpt_on=args.vfpt,
         vfpt_p_num=args.vfpt_p_num,
         vfpt_f_num=args.vfpt_f_num,
+        # STOP related
+        stop_on=args.stop,
+        stop_inter=args.stop_inter,
+        # Ours related
+        ours=args.ours
     )
 
     if 'deit' in args.model:
@@ -603,6 +613,13 @@ def main(args, ds_init):
             if args.output_dir and utils.is_main_process():
                 with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                     f.write(json.dumps(log_stats) + "\n")
+        
+        if args.distributed:
+            try:
+                torch.distributed.destroy_process_group()
+                print("Successfully destroyed process group")
+            except Exception as e:
+                print(f"Failed to destroy process group: {e}")
         exit(0)
         
 
