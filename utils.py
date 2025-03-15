@@ -404,7 +404,7 @@ class NativeScalerWithGradNormCount:
     state_dict_key = "amp_scaler"
 
     def __init__(self):
-        self._scaler = torch.cuda.amp.GradScaler()
+        self._scaler = torch.amp.GradScaler('cuda')
 
     def __call__(self, loss, optimizer, clip_grad=None, parameters=None, create_graph=False, update_grad=True):
         self._scaler.scale(loss).backward(create_graph=create_graph)
@@ -533,21 +533,24 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
         flag = False
         if args.test_best and args.eval:
             try:
-                load_specific_model(model, model_ema, args, output_dir, model_name='best')
+                load_specific_model(model, model_ema, args, output_dir, model_name='best', load_optimizer_states=False)
                 flag = True
-            except Exception:
+            except Exception as e:
+                print(f'Error: {e}')
                 print('No best model')
         if not flag:
             try:
                 load_specific_model(model, model_ema, args, output_dir, model_name='latest')
                 flag = True
-            except Exception:
+            except Exception as e:
+                print(f'Error: {e}')
                 print('No latest model')
         if not flag:
             try:
                 load_specific_model(model, model_ema, args, output_dir, model_name='best')
                 flag = True
-            except Exception:
+            except Exception as e:
+                print(f'Error: {e}')
                 print('No best model')
         if not flag: 
             import glob
@@ -563,10 +566,10 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
                 print('No other models')
 
 
-def load_specific_model(model, model_ema, args, output_dir, model_name):
+def load_specific_model(model, model_ema, args, output_dir, model_name, load_optimizer_states=True):
     args.resume = os.path.join(output_dir, f'checkpoint-{model_name}')
     print(f"Auto resume the {model_name} checkpoint")
-    _, client_states = model.load_checkpoint(args.output_dir, tag=f'checkpoint-{model_name}')
+    _, client_states = model.load_checkpoint(args.output_dir, tag=f'checkpoint-{model_name}', load_optimizer_states=load_optimizer_states)
     args.start_epoch = client_states['epoch'] + 1
     if model_ema is not None:
         if args.model_ema:

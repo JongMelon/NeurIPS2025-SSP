@@ -1,7 +1,7 @@
-export CUDA_VISIBLE_DEVICES=2,3
+export CUDA_VISIBLE_DEVICES=4
 export OMP_NUM_THREADS=1
 
-TOTAL_NUM_GPUS=2
+TOTAL_NUM_GPUS=1
 
 PORT=$(python -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1]); s.close()')
 echo "Using port: $PORT"
@@ -11,7 +11,7 @@ dataset="HMDB51"
 
 # declare -a tuning_configs=("ffn_adapt" "vpt" "fulltune" "svp")
 # declare -a tuning_configs=("ffn_adapt")
-declare -a tuning_configs=("vfpt")
+declare -a tuning_configs=("stop_inter")
 
 for tuning_config in "${tuning_configs[@]}"
 do
@@ -19,7 +19,7 @@ do
     output_dir="/data/ckpt/zhukai/VideoMamba-PEFT/output/output-ViM-$tuning_config-$dataset"
     log_dir="/data/ckpt/zhukai/VideoMamba-PEFT/logs/logs-ViM-$tuning_config-$dataset"
 
-    run_time_log_dir="${log_dir}/run_time_logs-ViM-${tuning_config-$dataset}.log"
+    run_time_log_dir="${log_dir}/run_time_logs-ViM-$tuning_config-$dataset.log"
     mkdir -p $log_dir
 
     python3 -m torch.distributed.run \
@@ -42,9 +42,9 @@ do
         --num_frames 8 \
         --num_workers 2 \
         --warmup_epochs 5 \
-        --warmup_steps 100 \
         --tubelet_size 1 \
-        --epochs 100 \
+        --epochs 200 \
+        --update_freq 2 \
         --lr 1e-4 \
         --layer_decay 0.8 \
         --drop_path 0.4 \
