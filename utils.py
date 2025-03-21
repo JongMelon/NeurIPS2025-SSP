@@ -536,21 +536,24 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
                 load_specific_model(model, model_ema, args, output_dir, model_name='best', load_optimizer_states=False)
                 flag = True
             except Exception as e:
-                print(f'Error: {e}')
+                if e:
+                    print(f'Error: {e}')
                 print('No best model')
         if not flag:
             try:
                 load_specific_model(model, model_ema, args, output_dir, model_name='latest')
                 flag = True
             except Exception as e:
-                print(f'Error: {e}')
+                if e:
+                    print(f'Error: {e}')
                 print('No latest model')
         if not flag:
             try:
                 load_specific_model(model, model_ema, args, output_dir, model_name='best')
                 flag = True
             except Exception as e:
-                print(f'Error: {e}')
+                if e:
+                    print(f'Error: {e}')
                 print('No best model')
         if not flag: 
             import glob
