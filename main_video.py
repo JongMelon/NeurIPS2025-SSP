@@ -172,6 +172,8 @@ def get_args():
         ], type=str, help='dataset')
     parser.add_argument('--output_dir', default='',
                         help='path where to save, empty for no saving')
+    parser.add_argument('--error_dir', default='',
+                        help='path where to save error samples, empty for no saving')
     parser.add_argument('--log_dir', default=None,
                         help='path where to tensorboard log')
     parser.add_argument('--device', default='cuda',
@@ -233,6 +235,7 @@ def get_args():
     parser.add_argument('--vfpt_f_num', default=2, type=int, help='number of VFPT fourier prompts')
 
     parser.add_argument('--stop', default=False, action='store_true', help='whether activate STOP')
+    parser.add_argument('--stop_no_mask', default=False, action='store_true', help='whether activate STOP without mask')
     parser.add_argument('--stop_inter', default=False, action='store_true', help='whether activate STOP with inter frame prompts')
 
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
@@ -381,6 +384,7 @@ def main(args, ds_init):
         vfpt_f_num=args.vfpt_f_num,
         # STOP related
         stop_on=args.stop,
+        stop_no_mask=args.stop_no_mask,
         stop_inter=args.stop_inter,
         # Ours related
         ours=args.ours
@@ -601,7 +605,8 @@ def main(args, ds_init):
         test_stats = final_test(
             data_loader_test, model, device, preds_file, amp_autocast,
             ds=args.enable_deepspeed, no_amp=args.no_amp, bf16=args.bf16,
-            maxk=5 if args.nb_classes >= 5 else 1
+            maxk=5 if args.nb_classes >= 5 else 1,
+            error_dir=args.error_dir
         )
         torch.distributed.barrier()
         if global_rank == 0:

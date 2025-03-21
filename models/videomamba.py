@@ -25,7 +25,9 @@ from .adapter import Adapter
 from .FNet import FNetBlock
 
 from .STOP import TemporalPrompt_3
+from .STOP import LocalPrompt_no_mask
 
+from .Ours import LocalPrompt
 from .Ours import PromptAttention
 
 try:
@@ -386,7 +388,11 @@ class VisionMamba(nn.Module):
 
                 for param in self.stop_inter_params:
                     torch.nn.init.xavier_uniform_(param.data)
+        elif self.tuning_config.stop_no_mask:
+            self.local_prompt_no_mask = LocalPrompt_no_mask(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
         elif self.tuning_config.ours:
+            self.local_prompt = LocalPrompt(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
+
             self.prompt_tokens_list = nn.ParameterList(
                 [nn.Parameter(torch.empty(1, self.num_frames, self.embed_dim)) for _ in range(self.depth)]
             )
@@ -479,6 +485,15 @@ class VisionMamba(nn.Module):
             x = rearrange(x, 'b c t h w -> b t c h w')
             x = self.stop(x)
             x = rearrange(x, 'b t c h w -> b c t h w')
+        elif self.tuning_config.stop_no_mask:
+            x = rearrange(x, 'b c t h w -> b t c h w')
+            x = self.local_prompt_no_mask(x)
+            x = rearrange(x, 'b t c h w -> b c t h w')
+        elif self.tuning_config.ours:
+            x = rearrange(x, 'b c t h w -> b t c h w')
+            x = self.local_prompt(x)
+            x = rearrange(x, 'b t c h w -> b c t h w')
+
         x = self.patch_embed(x)
         B, C, T, H, W = x.shape
         x = x.permute(0, 2, 3, 4, 1).reshape(B * T, H * W, C)
