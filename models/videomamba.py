@@ -21,6 +21,7 @@ import math
 from mamba_ssm.modules.mamba_simple import Mamba
 
 from .adapter import Adapter
+from .st_adapter import ST_Adapter
 
 from .FNet import FNetBlock
 
@@ -47,7 +48,7 @@ _MODELS = {
 class Block(nn.Module):
     def __init__(
         self, dim, mixer_cls, norm_cls=nn.LayerNorm, fused_add_norm=False, 
-        residual_in_fp32=False, drop_path=0., tuning_config=None
+        residual_in_fp32=False, drop_path=0., tuning_config=None, use_st_adapter=False
     ):
         """
         Simple block wrapping a mixer class with LayerNorm/RMSNorm and residual connection"
@@ -85,6 +86,8 @@ class Block(nn.Module):
             self.T_Adapter = Adapter(d_model=dim)
             self.S_Adapter = Adapter(d_model=dim)
             self.MLP_Adapter = Adapter(d_model=dim)
+        elif self.tuning_config.st_adapter:
+            self.st_adapter = ST_Adapter(in_channels=dim) if use_st_adapter else None
 
     def forward_features(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
@@ -129,6 +132,8 @@ class Block(nn.Module):
             )
             if self.tuning_config.ffn_adapt:
                 hidden_states = self.adaptmlp(hidden_states, add_residual=True)
+            elif self.tuning_config.st_adapter and self.st_adapter is not None:
+                hidden_states = self.st_adapter(hidden_states, T=t_dim)
         else:
             B = hidden_states.shape[0]
             # T-Adapter
@@ -177,6 +182,7 @@ def create_block(
     device=None,
     dtype=None,
     tuning_config=None,
+    use_st_adapter=False,
 ):
     factory_kwargs = {"device": device, "dtype": dtype}
     if ssm_cfg is None:
@@ -191,6 +197,7 @@ def create_block(
         fused_add_norm=fused_add_norm,
         residual_in_fp32=residual_in_fp32,
         tuning_config=tuning_config,
+        use_st_adapter=use_st_adapter,
     )
     block.layer_idx = layer_idx
     return block
@@ -305,7 +312,7 @@ class VisionMamba(nn.Module):
         self.checkpoint_num = checkpoint_num
         self.tuning_config = tuning_config
         self.depth = depth
-        self.num_frames = num_frames
+
         if self.tuning_config.joint_adapt:
             self.depth = depth // 2
         print(f'Use checkpoint: {use_checkpoint}')
@@ -334,24 +341,45 @@ class VisionMamba(nn.Module):
         inter_dpr = [0.0] + dpr
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0. else nn.Identity()
         # mamba blocks
-        self.layers = nn.ModuleList(
-            [
-                create_block(
-                    embed_dim,
-                    ssm_cfg=ssm_cfg,
-                    norm_epsilon=norm_epsilon,
-                    rms_norm=rms_norm,
-                    residual_in_fp32=residual_in_fp32,
-                    fused_add_norm=fused_add_norm,
-                    layer_idx=i,
-                    bimamba=bimamba,
-                    drop_path=inter_dpr[i],
-                    tuning_config=self.tuning_config,
-                    **factory_kwargs,
-                )
-                for i in range(self.depth)
-            ]
-        )
+        if not self.tuning_config.st_adapter:
+            self.layers = nn.ModuleList(
+                [
+                    create_block(
+                        embed_dim,
+                        ssm_cfg=ssm_cfg,
+                        norm_epsilon=norm_epsilon,
+                        rms_norm=rms_norm,
+                        residual_in_fp32=residual_in_fp32,
+                        fused_add_norm=fused_add_norm,
+                        layer_idx=i,
+                        bimamba=bimamba,
+                        drop_path=inter_dpr[i],
+                        tuning_config=self.tuning_config,
+                        **factory_kwargs,
+                    )
+                    for i in range(self.depth)
+                ]
+            )
+        else:
+            self.layers = nn.ModuleList(
+                [
+                    create_block(
+                        embed_dim,
+                        ssm_cfg=ssm_cfg,
+                        norm_epsilon=norm_epsilon,
+                        rms_norm=rms_norm,
+                        residual_in_fp32=residual_in_fp32,
+                        fused_add_norm=fused_add_norm,
+                        layer_idx=i,
+                        bimamba=bimamba,
+                        drop_path=inter_dpr[i],
+                        tuning_config=self.tuning_config,
+                        use_st_adapter=i >= self.depth - 12,
+                        **factory_kwargs,
+                    )
+                    for i in range(self.depth)
+                ]
+            )
         
         # output head
         self.norm_f = (nn.LayerNorm if not rms_norm else RMSNorm)(embed_dim, eps=norm_epsilon, **factory_kwargs)
@@ -382,7 +410,7 @@ class VisionMamba(nn.Module):
             if self.tuning_config.stop_inter:
                 self.stop_inter_params = nn.ParameterList(
                     [
-                        nn.Parameter(torch.empty(1, 1, 8, self.embed_dim)) for _ in range(self.num_frames)
+                        nn.Parameter(torch.empty(1, 1, 8, self.embed_dim)) for _ in range(num_frames)
                     ]
                 )
 
@@ -391,15 +419,15 @@ class VisionMamba(nn.Module):
         elif self.tuning_config.stop_no_mask:
             self.local_prompt_no_mask = LocalPrompt_no_mask(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
         elif self.tuning_config.ours:
-            self.total_prompt_num = self.num_frames * 1
+            self.total_prompt_num = num_frames * 1
 
             self.prompt_tokens_list = nn.ParameterList(
-                [nn.Parameter(torch.empty(1, self.num_frames, self.embed_dim)) for _ in range(self.depth)]
+                [nn.Parameter(torch.empty(1, num_frames, self.embed_dim)) for _ in range(self.depth)]
             )
             for token in self.prompt_tokens_list:
                 torch.nn.init.xavier_uniform_(token.data)
 
-            self.prompt_attention = PromptAttention(dim=embed_dim, num_frames=self.num_frames)
+            self.prompt_attention = PromptAttention(dim=embed_dim, num_frames=num_frames)
 
 
     def init_vpt(self, depth):
@@ -507,7 +535,7 @@ class VisionMamba(nn.Module):
 
             temporal_prompts = []
 
-            for frame_idx in range(self.num_frames - 1):
+            for frame_idx in range(T - 1):
                 temporal_prompt = self.stop.get_inter_frame_prompt(x[:, frame_idx : frame_idx + 2, :, :], frame_idx)
                 temporal_prompt = rearrange(temporal_prompt, 't b m d -> b t m d')
                 temporal_prompt = temporal_prompt + self.stop_inter_params[frame_idx].expand(B, -1, -1, -1)
@@ -589,11 +617,11 @@ class VisionMamba(nn.Module):
             if self.use_checkpoint and idx < self.checkpoint_num:
                 hidden_states, residual = layer(
                     hidden_states, residual, inference_params=inference_params,
-                    use_checkpoint=True
+                    use_checkpoint=True, t_dim=T
                 )
             else:
                 hidden_states, residual = layer(
-                    hidden_states, residual, inference_params=inference_params
+                    hidden_states, residual, inference_params=inference_params, t_dim=T
                 )
 
             if self.tuning_config.vpt_on:

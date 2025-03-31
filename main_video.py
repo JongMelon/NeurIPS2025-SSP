@@ -238,6 +238,8 @@ def get_args():
     parser.add_argument('--stop_no_mask', default=False, action='store_true', help='whether activate STOP without mask')
     parser.add_argument('--stop_inter', default=False, action='store_true', help='whether activate STOP with inter frame prompts')
 
+    parser.add_argument('--st_adapter', default=False, action='store_true', help='whether activate ST Adapter')
+
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
     parser.add_argument('--ours_alloc', default=False, action='store_true', help='whether use our method with allocation')
 
@@ -387,6 +389,8 @@ def main(args, ds_init):
         stop_on=args.stop,
         stop_no_mask=args.stop_no_mask,
         stop_inter=args.stop_inter,
+        # ST Adapter related
+        st_adapter=args.st_adapter,
         # Ours related
         ours=args.ours,
         ours_alloc=args.ours_alloc
