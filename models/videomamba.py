@@ -29,6 +29,7 @@ from .STOP import TemporalPrompt_3
 from .STOP import LocalPrompt_no_mask
 
 from .Ours import PromptAttention
+from .Ours import Inner_Prompt
 from .Ours import allocate_prompt_optimized
 
 try:
@@ -421,13 +422,15 @@ class VisionMamba(nn.Module):
         elif self.tuning_config.ours:
             self.total_prompt_num = num_frames * 1
 
+            self.inner_prompt = Inner_Prompt(in_channels=self.embed_dim)
+
             self.prompt_tokens_list = nn.ParameterList(
                 [nn.Parameter(torch.empty(1, num_frames, self.embed_dim)) for _ in range(self.depth)]
             )
             for token in self.prompt_tokens_list:
                 torch.nn.init.xavier_uniform_(token.data)
 
-            self.prompt_attention = PromptAttention(dim=embed_dim, num_frames=num_frames)
+            self.prompt_attention = PromptAttention(dim=embed_dim)
 
 
     def init_vpt(self, depth):
@@ -602,6 +605,7 @@ class VisionMamba(nn.Module):
                     updated_prompts = prompt_tokens + processed_tokens
 
                 hidden_reshaped = rearrange(hidden_states[:, 1:, :], 'b (t n) d -> b t n d', t=T)
+                hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
 
                 if self.tuning_config.ours_alloc:
                     for b in range(B):
