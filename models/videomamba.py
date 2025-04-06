@@ -30,7 +30,7 @@ from .STOP import LocalPrompt_no_mask
 
 from .Ours import PromptAttention
 from .Ours import Inner_Prompt
-from .Ours import allocate_prompt_optimized
+from .Ours import DynamicPromptAllocator
 
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
@@ -420,15 +420,24 @@ class VisionMamba(nn.Module):
         elif self.tuning_config.stop_no_mask:
             self.local_prompt_no_mask = LocalPrompt_no_mask(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
         elif self.tuning_config.ours:
-            self.total_prompt_num = num_frames * 1
+            if self.tuning_config.ours_alloc:
+                self.total_prompts = num_frames
+                if self.tuning_config.ours_alloc:
+                    self.allocator = DynamicPromptAllocator(self.total_prompts)
+
+                self.dynamic_prompt_list = nn.ParameterList(
+                    [
+                        nn.Parameter(torch.empty(1, self.total_prompts, self.embed_dim)) for _ in range(self.depth)
+                    ]
+                )
+
+                for prompt in self.dynamic_prompt_list:
+                    torch.nn.init.xavier_uniform_(prompt.data)
+
+                self.norm_diffs = None
+                self.prompt_counts = None
 
             self.inner_prompt = Inner_Prompt(in_channels=self.embed_dim)
-
-            self.prompt_tokens_list = nn.ParameterList(
-                [nn.Parameter(torch.empty(1, num_frames, self.embed_dim)) for _ in range(self.depth)]
-            )
-            for token in self.prompt_tokens_list:
-                torch.nn.init.xavier_uniform_(token.data)
 
             self.prompt_attention = PromptAttention(dim=embed_dim)
 
@@ -521,9 +530,6 @@ class VisionMamba(nn.Module):
 
         x = self.patch_embed(x)
 
-        if self.tuning_config.ours and self.tuning_config.ours_alloc:
-            self.prompts_offsets = allocate_prompt_optimized(x, self.total_prompt_num, training=self.training)
-
         B, C, T, H, W = x.shape
         x = x.permute(0, 2, 3, 4, 1).reshape(B * T, H * W, C)
 
@@ -559,12 +565,11 @@ class VisionMamba(nn.Module):
         x = x + self.temporal_pos_embedding
         x = rearrange(x, '(b n) t m -> b (t n) m', b=B, t=T)
 
-        if self.tuning_config.ours and not self.tuning_config.ours_alloc:
-            prompt_tokens = self.prompt_tokens_list[0].expand(B, -1, -1) # B T D
+        if self.tuning_config.ours:
             x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
-
-            x_with_prompts = torch.cat([x_reshaped, prompt_tokens.unsqueeze(2)], dim=2)
-            x = rearrange(x_with_prompts, 'b t n d -> b (t n) d')
+            zeros = torch.zeros((1, x_reshaped.shape[1], x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1)
+            x_expanded = torch.cat((x_reshaped, zeros.unsqueeze(2)), dim=2) # B T (N + 1) D
+            x = rearrange(x_expanded, 'b t n d -> b (t n) d')
 
         x = torch.cat((cls_tokens, x), dim=1)
 
@@ -597,26 +602,42 @@ class VisionMamba(nn.Module):
 
                 orig_last_tokens = last_tokens[:, :, N - 1, :] # B T D
                 processed_tokens = self.prompt_attention(orig_last_tokens) if idx > 0 else None
-                prompt_tokens = self.prompt_tokens_list[idx].expand(B, -1, -1)
 
                 if idx == 0:
-                    updated_prompts = prompt_tokens
+                    updated_prompts = torch.zeros_like(orig_last_tokens)
                 else:
-                    updated_prompts = prompt_tokens + processed_tokens
+                    updated_prompts = processed_tokens
 
                 hidden_reshaped = rearrange(hidden_states[:, 1:, :], 'b (t n) d -> b t n d', t=T)
-                hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+                feature_maps = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+                hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
 
+                prompt_positions = []
                 if self.tuning_config.ours_alloc:
-                    for b in range(B):
-                        for t in range(T):
-                            prompts_size = self.prompts_offsets[b, t + 1] - self.prompts_offsets[b, t]
-                            hidden_reshaped[b, t, 0 : prompts_size, :] = hidden_reshaped[b, t, 0 : prompts_size, :] + updated_prompts[b, self.prompts_offsets[b, t] : self.prompts_offsets[b, t + 1], :]
+                    if idx > 0:
+                        if idx <= 1:
+                            self.norm_diffs = self.allocator.compute_frame_differences(feature_maps=feature_maps)
+                            self.prompt_counts = self.allocator.allocate_prompt_tokens(norm_diffs=self.norm_diffs)
+
+                        hidden_reshaped[:, :, -1, :] = updated_prompts
+
+                        hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
+                        hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
+
+                        dynamic_prompts = self.dynamic_prompt_list[idx].expand(B, -1, -1)
+
+                        hidden_states, prompt_positions, residual = self.allocator.construct_sequence_with_prompts(
+                            hidden_states=hidden_states,
+                            prompts=dynamic_prompts,
+                            prompt_counts=self.prompt_counts,
+                            T=T, N=N+1, residual=residual
+                        )
                 else:
                     hidden_reshaped[:, :, -1, :] = updated_prompts
 
-                hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
-                hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
+                    hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
+                    hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
+
 
             if self.use_checkpoint and idx < self.checkpoint_num:
                 hidden_states, residual = layer(
@@ -636,6 +657,8 @@ class VisionMamba(nn.Module):
                 hidden_states = hidden_states[:, self.tuning_config.vfpt_p_num:, :]
                 if residual is not None:
                     residual = residual[:, self.tuning_config.vfpt_p_num:, :]
+            elif self.tuning_config.ours and self.tuning_config.ours_alloc and idx > 0:
+                hidden_states, residual = self.allocator.remove_prompts(hidden_states_processed=hidden_states, residual_processed=residual, prompt_positions=prompt_positions)
 
 
         if not self.fused_add_norm:

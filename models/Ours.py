@@ -1,47 +1,9 @@
 import torch
 import torch.nn as nn
 
+import torch.nn.functional as F
+
 import math
-
-from skimage.metrics import structural_similarity as ssim
-
-class PromptAttention_pos_embed(nn.Module):
-    def __init__(self, dim, num_frames = 8):
-        super().__init__()
-        self.attention = nn.MultiheadAttention(embed_dim=dim, num_heads=8)
-        self.scale = nn.Parameter(torch.ones(1))
-
-        position_encoding = torch.zeros(1, num_frames, dim)
-        position = torch.arange(0, num_frames).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, dim, 2) * -(math.log(10000.0) / dim))
-        position_encoding[0, :, 0::2] = torch.sin(position * div_term)
-        position_encoding[0, :, 1::2] = torch.cos(position * div_term)
-
-        self.register_buffer('fixed_pos_encoding', position_encoding)
-        self.pos_embedding = nn.Parameter(torch.empty(1, num_frames, dim))
-        nn.init.xavier_normal_(self.pos_embedding.data)
-        self.pos_ratio = nn.Parameter(torch.ones(1) * 0.5)
-
-    def forward(self, x):
-        # x shape: [B, T, D]
-        B, T, _ = x.shape
-
-        pos_ratio_clamped = torch.clamp(self.pos_ratio, 0.0, 1.0)
-        mixed_pos = (1 - pos_ratio_clamped) * self.fixed_pos_encoding[:, :T] + pos_ratio_clamped * self.pos_embedding[:, :T]
-
-        pos_embed = mixed_pos.expand(B, -1, -1)
-
-        x = x + pos_embed
-
-        x = x.permute(1, 0, 2) # [T, B, D]
-
-        attn_output, _ = self.attention(x, x, x)
-
-        attn_output = attn_output.permute(1, 0, 2)
-
-        scaled_output = attn_output * self.scale
-        return scaled_output
-
 
 DWCONV3D_DISABLE_CUDNN = True
 
@@ -107,383 +69,183 @@ class PromptAttention(nn.Module):
         return scaled_output
 
 
-class TokenScaler(nn.Module):
-    def __init__(self, num_tokens, init_value=0.0):
-        super(TokenScaler, self).__init__()
-        self.scale_factors = nn.Parameter(torch.ones(1, num_tokens, 1) * init_value)
-        self.activation = nn.PReLU()
+class DynamicPromptAllocator:
 
-    def forward(self, x):
-        # x shape: [B, N, D]
-        B, _, D = x.shape
-        scale_factors = self.activation(self.scale_factors).expand(B, -1, D)
-        scaled_x = x * scale_factors
-        return scaled_x
-
-
-class LocalPrompt(nn.Module):
-    def __init__(self, img_size=224, patch_size=16, embed_dim=576):
-        super().__init__()
-        self.kernel_spatial = 11
-        self.kernel_temporal = 3
-        self.kernel = (self.kernel_temporal, self.kernel_spatial, self.kernel_spatial)
-        self.padding = (int((self.kernel_temporal - 1) / 2), int((self.kernel_spatial - 1) / 2), int((self.kernel_spatial - 1) / 2))
-
-        self.img_size = img_size
-        self.embed_dim = embed_dim
-
-        hid_dim_1 = 9
-        hid_dim_2 = 9
-        hid_dim_3 = 16
-        hid_dim_l1 = 16
-
-        self.Conv = nn.Sequential(
-            nn.Conv3d(3, hid_dim_1, kernel_size=self.kernel, stride=1, padding=self.padding),
-            nn.Conv3d(hid_dim_1, hid_dim_1, kernel_size=self.kernel, stride=1, padding=self.padding),
-            nn.PReLU(),
-            nn.Conv3d(hid_dim_1, hid_dim_2, kernel_size=self.kernel, stride=1, padding=self.padding),
-            nn.PReLU(),
-            nn.Conv3d(hid_dim_2, hid_dim_3, kernel_size=self.kernel, stride=1, padding=self.padding),
-        )
-
-        self.MLP = nn.Sequential(
-            nn.Linear(hid_dim_3, hid_dim_l1),
-            nn.PReLU(),
-            nn.Linear(hid_dim_l1, 3),
-        )
-
-        self.dropout1 = nn.Dropout()
-        self.dropout2 = nn.Dropout()
-
-        self.cal_kernel_temporal = 3
-        self.cal_kernel_spatial = 11
-        self.cal_padding = (int((self.cal_kernel_temporal - 1) / 2), 
-                           int((self.cal_kernel_spatial - 1) / 2), 
-                           int((self.cal_kernel_spatial - 1) / 2))
-        self.Cal_Net = nn.Conv3d(3, 1, kernel_size=(self.cal_kernel_temporal, 
-                                                    self.cal_kernel_spatial, 
-                                                    self.cal_kernel_spatial), 
-                                stride=1, padding=self.cal_padding)
-
-        self.patch_size = patch_size
-        self.patch_count = self.img_size // self.patch_size
-        self.eta = 6
-        
-    def forward(self, x):
-        # torch.Size([16, 8, 3, 224, 224]) 
-        # print(x.shape)
-        B, T, C, W, H = x.shape
-
-        # 将x的第2和第3个维度交换
-        prompt = x.permute(0, 2, 1, 3, 4)
-        # torch.Size([16, 3, 8, 224, 224])
-        # print(prompt.shape)
-
-        prompt = self.Conv(prompt)
-        # torch.Size([16, 16, 8, 224, 224])
-
-        prompt = self.dropout1(prompt)
-        # print(prompt.shape)
-        prompt = prompt.permute(0, 2, 3, 4, 1)
-        # torch.Size([16, 8, 224, 224, 16]) 
-        # print(prompt.shape)
-
-        prompt = self.MLP(prompt)
-        # torch.Size([16, 8, 224, 224, 3])
-
-        prompt = self.dropout2(prompt)
-        # print(prompt.shape)
-        prompt = prompt.permute(0, 1, 4, 2, 3)
-        # torch.Size([16, 8, 3, 224, 224]) 
-        # print(prompt.shape)
-        prompt = self.dropout2(prompt)
-        mask = self.get_mask(x)
-        return x + prompt * 0.05 + prompt * mask * 0.05
+    def __init__(self, total_prompts):
+        self.total_prompts = total_prompts
     
-    def get_mask(self, x):
-        B, T, C, W, H = x.shape
-        self.B, self.T = B, T
-        x = x.permute(0, 2, 1, 3, 4)
-        # torch.Size([16, 3, 8, 224, 224])
-        x = self.Cal_Net(x)
+    def compute_frame_differences(self, feature_maps):
+        """
+        Args:
+            feature_maps: [B, T, N, D]
+        
+        Returns:
+            diffs_tensor: [B, T]
+            or None: when T <= 1
+        """
+        feature_maps_detached = feature_maps.detach()
+        _, T, _, _ = feature_maps_detached.shape
 
-        # torch.Size([16, 1, 8, 224, 224])
-        # 将x的第二个维度去掉
-        x = x.squeeze(1)
-        # torch.Size([16, 8, 224, 224])
-        # 根据网络输出来计算每帧每个 16*16 patch的变化程度，需要先将 x 按 patch 进行划分
-        x = x.reshape(B, T, self.patch_size, self.patch_count, self.patch_size, self.patch_count)
-        x = x.mean(dim=(2, 4))
-        # torch.Size([16, 8, 14, 14])
-        # 将每帧中大小为前10%的patch的值设为1，其余为0，不要改变元素的位置
-        # 首先找到每帧划分的数值
-        bar = x.reshape(B, T, -1)
-        # torch.Size([16, 8, 196])
-        bar = bar.sort(dim=2, descending=True)[0]
-        # torch.Size([16, 8, 196])
-        bar = bar[:, :, self.eta]
-        # torch.Size([16, 8])
-        # 将每帧中大于bar的值设为1，其余为0
-        x = x > bar.unsqueeze(2).unsqueeze(3)
-        # torch.Size([16, 8, 14, 14])
+        frame_features = torch.mean(feature_maps_detached, dim=2)  # B T D
 
-        # 将x再恢复为224*224
-        x = x.unsqueeze(2).unsqueeze(4)
-        # torch.Size([16, 8, 1, 14, 1, 14])
-        x = x.repeat(1, 1, self.patch_size, 1, self.patch_size, 1)
-        # torch.Size([16, 8, 16, 14, 16, 14])
-        x = x.reshape(B, T, self.img_size, self.img_size)
-        # torch.Size([16, 8, 224, 224])
-        # 扩展为3通道
-        x = x.unsqueeze(2)
-        # torch.Size([16, 8, 1, 224, 224])
-        # 复制3个通道
-        x = x.repeat(1, 1, 3, 1, 1)
-        # torch.Size([16, 8, 3, 224, 224])
-        return x
-
-
-def allocate_prompt(tensor : torch.Tensor, total_prompts, min_prompts_per_frame=0, training=True) -> torch.Tensor :
-    B, C, T, H, W = tensor.shape
-
-    frame_changes = torch.zeros((B, T), device=tensor.device)
-
-    for b in range(B):
-        frame_changes[b, 0] = 0.5
-
+        frame_diffs = []
         for t in range(1, T):
-            current_frame = tensor[b, :, t, :, :]
-            previous_frame = tensor[b, :, t - 1, :, :]
+            sim = F.cosine_similarity(frame_features[:, t - 1], frame_features[:, t], dim=-1)  
+            diff = 1.0 - sim
+            if t == 1:
+                frame_diffs.append(diff)
+            frame_diffs.append(diff)
 
-            current_frame_np = current_frame.float().cpu().numpy()
-            previous_frame_np = previous_frame.float().cpu().numpy()
+        if T <= 1 or len(frame_diffs) == 0:
+            return None
 
-            data_range = max(current_frame_np.max(), previous_frame_np.max()) - min(current_frame_np.min(), previous_frame_np.min())
+        diffs_tensor = torch.stack(frame_diffs, dim=1)  # B T
 
-            ssim_score = ssim(current_frame_np, previous_frame_np, channel_axis=0, data_range=data_range)
-            ssim_diff = 1.0 - (ssim_score + 1.0) / 2.0
+        min_diffs, _ = torch.min(diffs_tensor, dim=1, keepdim=True)
+        max_diffs, _ = torch.max(diffs_tensor, dim=1, keepdim=True)
 
-            frame_changes[b, t] = ssim_diff
+        diff_range = torch.clamp(max_diffs - min_diffs, min=1e-5)
+        norm_diffs = (diffs_tensor - min_diffs) / diff_range
 
-    if training:
-        noise = torch.rand_like(frame_changes) * 0.1
-        frame_changes = frame_changes * 0.9 + noise
+        return norm_diffs
 
-    remaining_prompts = total_prompts - T * min_prompts_per_frame
-
-    if remaining_prompts <= 0:
-
-        prompts_per_frame = torch.ones((B, T), device=tensor.device) * (total_prompts / T)
-        prompts_per_frame = torch.floor(prompts_per_frame).int()
-
-        extra = total_prompts - prompts_per_frame.sum(dim=1, keepdim=True)
-        for b in range(B):
-            for i in range(extra[b, 0].item()):
-                prompts_per_frame[b, i] += 1
-    else:
-        normalized_changes = frame_changes / (torch.sum(frame_changes, dim=1, keepdim=True) + 1e-8)
-        extra_prompts = normalized_changes * remaining_prompts
-
-        prompts_per_frame = min_prompts_per_frame + extra_prompts
-        prompts_per_frame = torch.floor(prompts_per_frame).int()
-
-        allocated = min_prompts_per_frame * T + prompts_per_frame.sum(dim=1, keepdim=True) - min_prompts_per_frame * T
-        extra = total_prompts - allocated
-
-        for b in range(B):
-            if extra[b, 0] > 0:
-                _, indices = torch.sort(frame_changes[b], descending=True)
-                for i in range(min(extra[b, 0].item(), T)):
-                    prompts_per_frame[b, indices[i]] += 1
-
-    prompt_offsets = torch.zeros((B, T + 1), dtype=torch.int64, device=tensor.device)
-
-    for b in range(B):
-        for t in range(T):
-            prompt_offsets[b, t + 1] = prompt_offsets[b, t] + prompts_per_frame[b, t]
-
-    return prompt_offsets
-
-
-def allocate_prompt_optimized(tensor: torch.Tensor, total_prompts, min_prompts_per_frame=0, training=True) -> torch.Tensor:
-    B, C, T, H, W = tensor.shape
-
-    frame_changes = torch.zeros((B, T), device=tensor.device)
-    frame_changes[:, 0] = 0.5
-
-    if T > 1:
-        current_frames = tensor[:, :, 1 : T, :, :]  # [B, C, T - 1, H, W]
-        previous_frames = tensor[:, :, 0 : T - 1, :, :]  # [B, C, T - 1, H, W]
-
-        current_flat = current_frames.reshape(B * (T - 1), C, H, W)
-        previous_flat = previous_frames.reshape(B * (T - 1), C, H, W)
-
-        ssim_diffs = batch_ssim_diff(current_flat, previous_flat)
-
-        with torch.no_grad():
-            ssim_diffs = torch.nan_to_num(ssim_diffs, nan=0.5, posinf=1.0, neginf=0.0)
-
-            ssim_diffs = torch.clamp(ssim_diffs, 0.1, 0.9)
-
-            if ssim_diffs.numel() > 1:
-                sorted_vals, _ = torch.sort(ssim_diffs)
-                ranks = torch.linspace(0.1, 0.9, steps=sorted_vals.numel(), device=sorted_vals.device)
-
-                mapping = dict(zip(sorted_vals.tolist(), ranks.tolist()))
-
-                ssim_cpu = ssim_diffs.cpu()
-                uniform_diffs = torch.tensor([mapping[val] for val in ssim_cpu.tolist()], 
-                                            device=ssim_diffs.device)
-                ssim_diffs = uniform_diffs
-
-        ssim_diffs = ssim_diffs.reshape(B, T - 1)
-
-        frame_changes[:, 1:] = ssim_diffs
-
-    if training:
-        noise = torch.rand_like(frame_changes, device=tensor.device) * 0.1
-        frame_changes = frame_changes * 0.9 + noise
-
-    remaining_prompts = total_prompts - T * min_prompts_per_frame
-
-    if remaining_prompts <= 0:
-        prompts_per_frame = torch.full((B, T), total_prompts // T, device=tensor.device)
-
-        remainder = total_prompts - (total_prompts // T) * T
-        if remainder > 0:
-            indices = torch.arange(remainder, device=tensor.device)
-            batch_indices = torch.arange(B, device=tensor.device).unsqueeze(1)
-            prompts_per_frame[batch_indices, indices] += 1
-    else:
-        sum_changes = torch.sum(frame_changes, dim=1, keepdim=True)
-        normalized_changes = frame_changes / (sum_changes + 1e-8)
-
-        extra_prompts = normalized_changes * remaining_prompts
-        prompts_per_frame = min_prompts_per_frame + extra_prompts.floor().int()
-
-        allocated = torch.sum(prompts_per_frame, dim=1, keepdim=True)
-        extra = total_prompts - allocated
-
-        for b in range(B):
-            if extra[b, 0] > 0:
-                _, indices = torch.sort(frame_changes[b], descending=True)
-                extra_count = min(extra[b, 0].item(), T)
-                prompts_per_frame[b, indices[:extra_count]] += 1
-
-    prompts_per_frame_cumsum = torch.cumsum(prompts_per_frame, dim=1)
-
-    prompt_offsets = torch.zeros((B, T + 1), dtype=torch.int64, device=tensor.device)
-    prompt_offsets[:, 1:] = prompts_per_frame_cumsum
-
-    return prompt_offsets
-
-
-def batch_ssim_diff(current_frames, previous_frames):
-
-    import kornia.metrics as metrics
+    def allocate_prompt_tokens(self, norm_diffs):
+        """  
+        Args:
+            norm_diffs: [B, T] or None
+        
+        Returns:
+            prompt_counts: [B, T]
+            or [] when norm_diffs is None
+        """
+        if norm_diffs is None:
+            return []
     
-    with torch.no_grad():
-        min_vals_current = current_frames.reshape(current_frames.shape[0], -1).min(dim=1)[0]
-        max_vals_current = current_frames.reshape(current_frames.shape[0], -1).max(dim=1)[0]
+        B, T = norm_diffs.shape
+
+        if (norm_diffs.abs() < 1e-6).all():
+            base_count = torch.ones(B, T, dtype=torch.int, device=norm_diffs.device) * (self.total_prompts // T)
+            remainder = self.total_prompts % T
+            assert remainder == 0
+            return base_count
+
+        normalized_diffs = norm_diffs / (norm_diffs.sum(dim=1, keepdim=True) + 1e-8)
+        prompt_counts = (normalized_diffs * self.total_prompts).floor().int()
+
+        remaining = self.total_prompts - prompt_counts.sum(dim=1, keepdim=True)
+        prompt_counts[:, -1] += remaining.squeeze(1)
+
+        return prompt_counts
+
+    def construct_sequence_with_prompts(self, hidden_states, prompts, 
+                                  prompt_counts, T, N, residual=None):
+        """
+        Args:
+            hidden_states: [B, L, D], with CLS token
+            prompts: [B, T, D]
+            prompt_counts: [B, T], number of prompts to insert after frames or [], note that the sum of dim 2 is P = total_prompts
+            T: number of frames
+            N: number of tokens per frame
+            residual: Optional[Tensor]
         
-        min_vals_prev = previous_frames.reshape(previous_frames.shape[0], -1).min(dim=1)[0]
-        max_vals_prev = previous_frames.reshape(previous_frames.shape[0], -1).max(dim=1)[0]
+        Returns:
+            hidden_states_with_prompt: [B, L', D], L' = L + P'
+            prompt_positions: list of B lists, each containing indices where prompts are inserted for that batch
+            adjusted_residual: Optional[Tensor]
+        """
+        B, _, D = hidden_states.shape
 
-        global_min = torch.min(
-            torch.min(min_vals_current),
-            torch.min(min_vals_prev)
-        ).item()
-        
-        global_max = torch.max(
-            torch.max(max_vals_current),
-            torch.max(max_vals_prev)
-        ).item()
+        prompt_positions = [[] for _ in range(B)]
 
-        data_range = float(global_max - global_min)
-
-        if data_range < 1e-6:
-            data_range = 1.0
-
-        if current_frames.shape[1] == 1:
-            current_frames = current_frames.repeat(1, 3, 1, 1)
-            previous_frames = previous_frames.repeat(1, 3, 1, 1)
-
-        ssim_values = metrics.ssim(
-            current_frames, 
-            previous_frames,
-            window_size=5,
-            max_val=data_range
-        )
-
-        ssim_diffs = 1.0 - (ssim_values.mean(dim=[1, 2, 3]) + 1.0) / 2.0
-
-        return ssim_diffs
-
-
-def allocate_prompt_optimized_simple(tensor: torch.Tensor, total_prompts, min_prompts_per_frame=0, training=True) -> torch.Tensor:
-    B, C, T, H, W = tensor.shape
-
-    frame_changes = torch.zeros((B, T), device=tensor.device)
-    frame_changes[:, 0] = 0.5
-
-    if T > 1:
-        current_frames = tensor[:, :, 1 : T, :, :]  # [B, C, T - 1, H, W]
-        previous_frames = tensor[:, :, 0 : T - 1, :, :]  # [B, C, T - 1, H, W]
-
-        current_flat = current_frames.reshape(B * (T - 1), C, H, W)
-        previous_flat = previous_frames.reshape(B * (T - 1), C, H, W)
-
-        with torch.no_grad():
-            diffs = torch.abs(current_flat - previous_flat).mean(dim=[1, 2, 3])
-
-            if diffs.numel() > 1:
-                min_diff = diffs.min()
-                max_diff = diffs.max()
-                if max_diff > min_diff:
-                    norm_diffs = 0.2 + 0.6 * (diffs - min_diff) / (max_diff - min_diff)
-                else:
-                    norm_diffs = torch.ones_like(diffs) * 0.5
-            else:
-                norm_diffs = torch.ones_like(diffs) * 0.5
-
-        ssim_diffs = norm_diffs.reshape(B, T - 1)
-
-        frame_changes[:, 1:] = ssim_diffs
-
-    if training:
-        noise = torch.rand_like(frame_changes, device=tensor.device) * 0.1
-        frame_changes = frame_changes * 0.9 + noise
-
-    remaining_prompts = total_prompts - T * min_prompts_per_frame
-
-    if remaining_prompts <= 0:
-        prompts_per_frame = torch.full((B, T), total_prompts // T, device=tensor.device)
-
-        remainder = total_prompts - (total_prompts // T) * T
-        if remainder > 0:
-            indices = torch.arange(remainder, device=tensor.device)
-            batch_indices = torch.arange(B, device=tensor.device).unsqueeze(1)
-            prompts_per_frame[batch_indices, indices] += 1
-    else:
-        sum_changes = torch.sum(frame_changes, dim=1, keepdim=True)
-        normalized_changes = frame_changes / (sum_changes + 1e-8)
-
-        extra_prompts = normalized_changes * remaining_prompts
-        prompts_per_frame = min_prompts_per_frame + extra_prompts.floor().int()
-
-        allocated = torch.sum(prompts_per_frame, dim=1, keepdim=True)
-        extra = total_prompts - allocated
+        final_sequences = []
+        final_residuals = [] if residual is not None else None
 
         for b in range(B):
-            if extra[b, 0] > 0:
-                _, indices = torch.sort(frame_changes[b], descending=True)
-                extra_count = min(extra[b, 0].item(), T)
-                prompts_per_frame[b, indices[:extra_count]] += 1
+            current_hidden = hidden_states[b]  # [L, D]
+            current_prompt_counts = prompt_counts[b]  # [T]
 
-    prompts_per_frame_cumsum = torch.cumsum(prompts_per_frame, dim=1)
+            sequence_parts = []
+            residual_parts = [] if residual is not None else None
+            current_pos = 0
+            prompt_index = 0
 
-    prompt_offsets = torch.zeros((B, T + 1), dtype=torch.int64, device=tensor.device)
-    prompt_offsets[:, 1:] = prompts_per_frame_cumsum
+            sequence_parts.append(current_hidden[0 : 1])  # [1, D]
+            if residual is not None:
+                residual_parts.append(residual[b, 0 : 1])  # [1, D]
+            current_pos += 1
 
-    return prompt_offsets
+            for t in range(T):
+                frame_start = 1 + t * N
 
+                frame_tokens = current_hidden[frame_start : frame_start + N]  # [N, D]
+                sequence_parts.append(frame_tokens)
+                if residual is not None:
+                    residual_parts.append(residual[b, frame_start : frame_start + N])
+                current_pos += N
+
+                num_prompts_after_frame = current_prompt_counts[t].item()
+                if num_prompts_after_frame > 0:
+                    frame_prompts = prompts[b, prompt_index : prompt_index + num_prompts_after_frame]
+                    #frame_prompts = prompts[b, t, : num_prompts_after_frame]  # [P, D]
+                    prompt_index += num_prompts_after_frame
+                    sequence_parts.append(frame_prompts)
+
+                    if residual is not None:
+                        residual_parts.append(frame_prompts)
+
+                    for p in range(num_prompts_after_frame):
+                        prompt_positions[b].append(current_pos + p)
+                    current_pos += num_prompts_after_frame
+
+            current_sequence = torch.cat(sequence_parts, dim=0)  # [L', D]
+            final_sequences.append(current_sequence)
+
+            if residual is not None:
+                current_residual = torch.cat(residual_parts, dim=0)  # [L', D]
+                final_residuals.append(current_residual)
+
+        hidden_states_with_prompt = torch.stack(final_sequences, dim=0)  # [B, L', D]
+
+        adjusted_residual = None
+        if residual is not None:
+            adjusted_residual = torch.stack(final_residuals, dim=0)  # [B, L', D]
+
+        return hidden_states_with_prompt, prompt_positions, adjusted_residual
+
+
+    def remove_prompts(self, hidden_states_processed, residual_processed, prompt_positions):
+        """
+        Args:
+            hidden_states_processed: [B, L', D]
+            residual_processed: [B, L', D]
+            prompt_positions: list of B lists, each containing indices where prompts are inserted for that batch
+        
+        Returns:
+            hidden_states: [B, L, D]
+            residual: [B, L, D]
+        """
+
+        B, L_prime, _ = hidden_states_processed.shape
+        result_hidden_states = []
+        result_residuals = [] if residual_processed is not None else None
+
+        for b in range(B):
+            positions_to_remove = set(prompt_positions[b])
+            keep_indices = [i for i in range(L_prime) if i not in positions_to_remove]
+            keep_indices_tensor = torch.tensor(keep_indices, device=hidden_states_processed.device, dtype=torch.long)
+
+            current_hidden = hidden_states_processed[b].index_select(0, keep_indices_tensor)
+            result_hidden_states.append(current_hidden)
+
+            if residual_processed is not None:
+                current_residual = residual_processed[b].index_select(0, keep_indices_tensor)
+                result_residuals.append(current_residual)
+
+        hidden_states = torch.stack(result_hidden_states, dim=0)
+        
+        residual = None
+        if residual_processed is not None:
+            residual = torch.stack(result_residuals, dim=0)
+
+        return hidden_states, residual
+    
