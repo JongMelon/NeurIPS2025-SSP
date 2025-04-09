@@ -225,7 +225,7 @@ def get_args():
     parser.add_argument('--vpt_num', default=1, type=int, help='number of VPT prompts')
 
     parser.add_argument('--svp', default=False, action='store_true', help='whether activate SVP')
-    parser.add_argument('--svp_shared_layers', default=8, type=int, help='number of shared layers in SVP')
+    parser.add_argument('--svp_shared_layers', default=32, type=int, help='number of shared layers in SVP')
     parser.add_argument('--svp_drop', default=0.0, type=float, help='dropout rate in SVP')
 
     parser.add_argument('--joint_adapt', default=False, action='store_true', help='whether activate Joint Adapter')
@@ -235,8 +235,6 @@ def get_args():
     parser.add_argument('--vfpt_f_num', default=2, type=int, help='number of VFPT fourier prompts')
 
     parser.add_argument('--stop', default=False, action='store_true', help='whether activate STOP')
-    parser.add_argument('--stop_no_mask', default=False, action='store_true', help='whether activate STOP without mask')
-    parser.add_argument('--stop_inter', default=False, action='store_true', help='whether activate STOP with inter frame prompts')
 
     parser.add_argument('--st_adapter', default=False, action='store_true', help='whether activate ST Adapter')
 
@@ -387,8 +385,6 @@ def main(args, ds_init):
         vfpt_f_num=args.vfpt_f_num,
         # STOP related
         stop_on=args.stop,
-        stop_no_mask=args.stop_no_mask,
-        stop_inter=args.stop_inter,
         # ST Adapter related
         st_adapter=args.st_adapter,
         # Ours related
