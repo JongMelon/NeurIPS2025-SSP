@@ -3,6 +3,7 @@
 import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from functools import partial
 from torch import Tensor
 from typing import Optional
@@ -26,7 +27,6 @@ from .st_adapter import ST_Adapter
 from .FNet import FNetBlock
 
 from .STOP import TemporalPrompt_3
-from .STOP import LocalPrompt_no_mask
 
 from .Ours import PromptAttention
 from .Ours import Inner_Prompt
@@ -375,7 +375,7 @@ class VisionMamba(nn.Module):
                         bimamba=bimamba,
                         drop_path=inter_dpr[i],
                         tuning_config=self.tuning_config,
-                        use_st_adapter=i >= self.depth - 12,
+                        use_st_adapter=i >= self.depth - 6,
                         **factory_kwargs,
                     )
                     for i in range(self.depth)
@@ -405,20 +405,17 @@ class VisionMamba(nn.Module):
             self.init_vpt(self.depth)
         elif self.tuning_config.vfpt_on:
             self.init_vfpt(self.depth)
-        elif self.tuning_config.stop_on or self.tuning_config.stop_inter:
+        elif self.tuning_config.stop_on:
             self.stop = TemporalPrompt_3(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
 
-            if self.tuning_config.stop_inter:
-                self.stop_inter_params = nn.ParameterList(
-                    [
-                        nn.Parameter(torch.empty(1, 1, 8, self.embed_dim)) for _ in range(num_frames)
-                    ]
-                )
+            self.stop_inter_params = nn.ParameterList(
+                [
+                    nn.Parameter(torch.empty(1, 1, 8, self.embed_dim)) for _ in range(num_frames)
+                ]
+            )
 
-                for param in self.stop_inter_params:
-                    torch.nn.init.xavier_uniform_(param.data)
-        elif self.tuning_config.stop_no_mask:
-            self.local_prompt_no_mask = LocalPrompt_no_mask(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
+            for param in self.stop_inter_params:
+                torch.nn.init.xavier_uniform_(param.data)
         elif self.tuning_config.ours:
             if self.tuning_config.ours_alloc:
                 self.total_prompts = num_frames
@@ -439,6 +436,12 @@ class VisionMamba(nn.Module):
 
             self.inner_prompt = Inner_Prompt(in_channels=self.embed_dim)
 
+            if not self.tuning_config.ours_alloc:
+                self.dynamic_scales = nn.ParameterList(
+                    [
+                        nn.Parameter(torch.zeros(1)) for _ in range(self.depth - 1)
+                    ]
+                )
             self.prompt_attention = PromptAttention(dim=embed_dim)
 
 
@@ -519,13 +522,9 @@ class VisionMamba(nn.Module):
         _load_weights(self, checkpoint_path, prefix)
 
     def forward_features(self, x, inference_params=None):
-        if self.tuning_config.stop_on or self.tuning_config.stop_inter:
+        if self.tuning_config.stop_on:
             x = rearrange(x, 'b c t h w -> b t c h w')
             x = self.stop(x)
-            x = rearrange(x, 'b t c h w -> b c t h w')
-        elif self.tuning_config.stop_no_mask:
-            x = rearrange(x, 'b c t h w -> b t c h w')
-            x = self.local_prompt_no_mask(x)
             x = rearrange(x, 'b t c h w -> b c t h w')
 
         x = self.patch_embed(x)
@@ -539,7 +538,7 @@ class VisionMamba(nn.Module):
 
         N = H * W
 
-        if self.tuning_config.stop_inter:
+        if self.tuning_config.stop_on:
             x = rearrange(x, '(b t) n m -> b t n m', b=B, t=T)
 
             temporal_prompts = []
@@ -600,16 +599,31 @@ class VisionMamba(nn.Module):
                 last_tokens = hidden_states[:, 1:, :]
                 last_tokens = rearrange(last_tokens, 'b (t n) d -> b t n d', t=T)
 
-                orig_last_tokens = last_tokens[:, :, N - 1, :] # B T D
-                processed_tokens = self.prompt_attention(orig_last_tokens) if idx > 0 else None
-
-                if idx == 0:
-                    updated_prompts = torch.zeros_like(orig_last_tokens)
-                else:
-                    updated_prompts = processed_tokens
-
                 hidden_reshaped = rearrange(hidden_states[:, 1:, :], 'b (t n) d -> b t n d', t=T)
                 feature_maps = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+
+                if idx > 0:
+                    orig_last_tokens = last_tokens[:, :, N - 1, :].clone() # B T D
+
+                    if not self.tuning_config.ours_alloc:
+                        with torch.no_grad():
+                            distributions = F.softmax(feature_maps.detach(), dim=-1) # [B, T, N, D]
+                            entropy = -torch.sum(distributions * torch.log(distributions + 1e-10), dim=-1) # [B, T, N]
+                            importance = 1.0 - entropy/entropy.max() # [B, T, N]
+                            importance_mean = importance.mean(dim=-1) # [B, T]
+                            importance_weights = F.softmax(importance_mean, dim=1) # [B, T]
+                        importance_weights = importance_weights.detach()
+
+                        scaling_factor = self.dynamic_scales[idx - 1] * importance_weights.unsqueeze(-1)
+                        weighted_tokens = orig_last_tokens * (1 + scaling_factor)
+
+                        processed_tokens = self.prompt_attention(weighted_tokens)
+                    else:
+                        processed_tokens = self.prompt_attention(orig_last_tokens)
+                    updated_prompts = processed_tokens
+                else:
+                    updated_prompts = torch.zeros_like(last_tokens[:, :, N - 1, :])
+
                 hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
 
                 prompt_positions = []
