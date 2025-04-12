@@ -166,7 +166,7 @@ def get_args():
     parser.add_argument('--trimmed', type=int, default=60)
     parser.add_argument('--time_stride', type=int, default=16)
     parser.add_argument('--data_set', default='Kinetics', choices=[
-        'Kinetics', 'Kinetics_sparse', 
+        'Kinetics', 'Kinetics_sparse', 'diving48',
         'SSV2', 'UCF101', 'HMDB51', 'image_folder',
         'mitv1_sparse', 'LVU', 'COIN', 'Breakfast'
         ], type=str, help='dataset')
@@ -231,15 +231,15 @@ def get_args():
     parser.add_argument('--joint_adapt', default=False, action='store_true', help='whether activate Joint Adapter')
 
     parser.add_argument('--vfpt', default=False, action='store_true', help='whether activate VFPT')
-    parser.add_argument('--vfpt_p_num', default=4, type=int, help='number of VFPT prompts')
-    parser.add_argument('--vfpt_f_num', default=2, type=int, help='number of VFPT fourier prompts')
+    parser.add_argument('--vfpt_p_num', default=80, type=int, help='number of VFPT prompts')
+    parser.add_argument('--vfpt_f_num', default=40, type=int, help='number of VFPT fourier prompts')
 
     parser.add_argument('--stop', default=False, action='store_true', help='whether activate STOP')
 
     parser.add_argument('--st_adapter', default=False, action='store_true', help='whether activate ST Adapter')
 
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
-    parser.add_argument('--ours_alloc', default=False, action='store_true', help='whether use our method with allocation')
+    parser.add_argument('--ours_num', default=3, type=int, help='number of our attention blocks')
 
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
@@ -389,7 +389,7 @@ def main(args, ds_init):
         st_adapter=args.st_adapter,
         # Ours related
         ours=args.ours,
-        ours_alloc=args.ours_alloc
+        ours_num=args.ours_num
     )
 
     if 'deit' in args.model:

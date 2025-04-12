@@ -30,7 +30,6 @@ from .STOP import TemporalPrompt_3
 
 from .Ours import PromptAttention
 from .Ours import Inner_Prompt
-from .Ours import DynamicPromptAllocator
 
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
@@ -417,32 +416,19 @@ class VisionMamba(nn.Module):
             for param in self.stop_inter_params:
                 torch.nn.init.xavier_uniform_(param.data)
         elif self.tuning_config.ours:
-            if self.tuning_config.ours_alloc:
-                self.total_prompts = num_frames
-                if self.tuning_config.ours_alloc:
-                    self.allocator = DynamicPromptAllocator(self.total_prompts)
-
-                self.dynamic_prompt_list = nn.ParameterList(
-                    [
-                        nn.Parameter(torch.empty(1, self.total_prompts, self.embed_dim)) for _ in range(self.depth)
-                    ]
-                )
-
-                for prompt in self.dynamic_prompt_list:
-                    torch.nn.init.xavier_uniform_(prompt.data)
-
-                self.norm_diffs = None
-                self.prompt_counts = None
-
             self.inner_prompt = Inner_Prompt(in_channels=self.embed_dim)
 
-            if not self.tuning_config.ours_alloc:
-                self.dynamic_scales = nn.ParameterList(
-                    [
-                        nn.Parameter(torch.zeros(1)) for _ in range(self.depth - 1)
-                    ]
-                )
-            self.prompt_attention = PromptAttention(dim=embed_dim)
+            self.dynamic_scales = nn.ParameterList(
+                [
+                    nn.Parameter(torch.zeros(1)) for _ in range(self.depth - 1)
+                ]
+            )
+
+            self.prompt_attentions = nn.ModuleList(
+                [
+                    PromptAttention(dim=embed_dim) for _ in range(self.tuning_config.ours_num)
+                ]
+            )
 
 
     def init_vpt(self, depth):
@@ -566,8 +552,8 @@ class VisionMamba(nn.Module):
 
         if self.tuning_config.ours:
             x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
-            zeros = torch.zeros((1, x_reshaped.shape[1], x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1)
-            x_expanded = torch.cat((x_reshaped, zeros.unsqueeze(2)), dim=2) # B T (N + 1) D
+            zeros = torch.zeros((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
+            x_expanded = torch.cat((x_reshaped, zeros), dim=2) # B T (N + ours_num) D
             x = rearrange(x_expanded, 'b t n d -> b (t n) d')
 
         x = torch.cat((cls_tokens, x), dim=1)
@@ -605,52 +591,25 @@ class VisionMamba(nn.Module):
                 if idx > 0:
                     orig_last_tokens = last_tokens[:, :, N - 1, :].clone() # B T D
 
-                    if not self.tuning_config.ours_alloc:
-                        with torch.no_grad():
-                            distributions = F.softmax(feature_maps.detach(), dim=-1) # [B, T, N, D]
-                            entropy = -torch.sum(distributions * torch.log(distributions + 1e-10), dim=-1) # [B, T, N]
-                            importance = 1.0 - entropy/entropy.max() # [B, T, N]
-                            importance_mean = importance.mean(dim=-1) # [B, T]
-                            importance_weights = F.softmax(importance_mean, dim=1) # [B, T]
-                        importance_weights = importance_weights.detach()
+                    with torch.no_grad():
+                        distributions = F.softmax(feature_maps.detach(), dim=-1) # [B, T, N, D]
+                        entropy = -torch.sum(distributions * torch.log(distributions + 1e-10), dim=-1) # [B, T, N]
+                        importance = 1.0 - entropy/entropy.max() # [B, T, N]
+                        importance_mean = importance.mean(dim=-1) # [B, T]
+                        importance_weights = F.softmax(importance_mean, dim=1) # [B, T]
+                    importance_weights = importance_weights.detach()
 
-                        scaling_factor = self.dynamic_scales[idx - 1] * importance_weights.unsqueeze(-1)
-                        weighted_tokens = orig_last_tokens * (1 + scaling_factor)
+                    scaling_factor = self.dynamic_scales[idx - 1] * importance_weights.unsqueeze(-1)
+                    weighted_tokens = orig_last_tokens * (1 + scaling_factor)
 
-                        processed_tokens = self.prompt_attention(weighted_tokens)
-                    else:
-                        processed_tokens = self.prompt_attention(orig_last_tokens)
-                    updated_prompts = processed_tokens
-                else:
-                    updated_prompts = torch.zeros_like(last_tokens[:, :, N - 1, :])
+                    for i in range(self.tuning_config.ours_num):
+                        hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens)
+
 
                 hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
 
-                prompt_positions = []
-                if self.tuning_config.ours_alloc:
-                    if idx > 0:
-                        if idx <= 1:
-                            self.norm_diffs = self.allocator.compute_frame_differences(feature_maps=feature_maps)
-                            self.prompt_counts = self.allocator.allocate_prompt_tokens(norm_diffs=self.norm_diffs)
-
-                        hidden_reshaped[:, :, -1, :] = updated_prompts
-
-                        hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
-                        hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
-
-                        dynamic_prompts = self.dynamic_prompt_list[idx].expand(B, -1, -1)
-
-                        hidden_states, prompt_positions, residual = self.allocator.construct_sequence_with_prompts(
-                            hidden_states=hidden_states,
-                            prompts=dynamic_prompts,
-                            prompt_counts=self.prompt_counts,
-                            T=T, N=N+1, residual=residual
-                        )
-                else:
-                    hidden_reshaped[:, :, -1, :] = updated_prompts
-
-                    hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
-                    hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
+                hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
+                hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
 
 
             if self.use_checkpoint and idx < self.checkpoint_num:
@@ -671,8 +630,6 @@ class VisionMamba(nn.Module):
                 hidden_states = hidden_states[:, self.tuning_config.vfpt_p_num:, :]
                 if residual is not None:
                     residual = residual[:, self.tuning_config.vfpt_p_num:, :]
-            elif self.tuning_config.ours and self.tuning_config.ours_alloc and idx > 0:
-                hidden_states, residual = self.allocator.remove_prompts(hidden_states_processed=hidden_states, residual_processed=residual, prompt_positions=prompt_positions)
 
 
         if not self.fused_add_norm:
