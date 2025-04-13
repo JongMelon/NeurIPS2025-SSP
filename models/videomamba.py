@@ -30,6 +30,7 @@ from .STOP import TemporalPrompt_3
 
 from .Ours import PromptAttention
 from .Ours import Inner_Prompt
+from .Ours import Inner_Prompt2
 
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
@@ -416,7 +417,9 @@ class VisionMamba(nn.Module):
             for param in self.stop_inter_params:
                 torch.nn.init.xavier_uniform_(param.data)
         elif self.tuning_config.ours:
-            self.inner_prompt = Inner_Prompt(in_channels=self.embed_dim)
+            #self.inner_prompt = Inner_Prompt(in_channels=self.embed_dim)
+            spatial_size = img_size // patch_size
+            self.inner_prompt = Inner_Prompt2(in_channels=self.embed_dim, spatial_size=spatial_size, out_features=self.tuning_config.ours_num)
 
             self.dynamic_scales = nn.ParameterList(
                 [
@@ -586,12 +589,13 @@ class VisionMamba(nn.Module):
                 last_tokens = rearrange(last_tokens, 'b (t n) d -> b t n d', t=T)
 
                 hidden_reshaped = rearrange(hidden_states[:, 1:, :], 'b (t n) d -> b t n d', t=T)
-                feature_maps = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+                #feature_maps = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+                feature_maps, inters = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
 
                 if idx > 0:
                     orig_last_tokens = last_tokens[:, :, N - 1, :].clone() # B T D
 
-                    with torch.no_grad():
+                    '''with torch.no_grad():
                         distributions = F.softmax(feature_maps.detach(), dim=-1) # [B, T, N, D]
                         entropy = -torch.sum(distributions * torch.log(distributions + 1e-10), dim=-1) # [B, T, N]
                         importance = 1.0 - entropy/entropy.max() # [B, T, N]
@@ -600,10 +604,11 @@ class VisionMamba(nn.Module):
                     importance_weights = importance_weights.detach()
 
                     scaling_factor = self.dynamic_scales[idx - 1] * importance_weights.unsqueeze(-1)
-                    weighted_tokens = orig_last_tokens * (1 + scaling_factor)
+                    weighted_tokens = orig_last_tokens * (1 + scaling_factor)'''
 
                     for i in range(self.tuning_config.ours_num):
-                        hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens)
+                        weighted_tokens = orig_last_tokens
+                        hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens) + inters[i] * self.dynamic_scales[idx - 1]
 
 
                 hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
