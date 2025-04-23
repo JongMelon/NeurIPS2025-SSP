@@ -240,6 +240,8 @@ def get_args():
 
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
     parser.add_argument('--ours_num', default=3, type=int, help='number of our attention blocks')
+    parser.add_argument('--ours_inner_dim', default=384, type=int, help='dim of our inner blocks')
+    parser.add_argument('--ours_attn_dim', default=256, type=int, help='dim of our attention blocks')
 
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
@@ -389,7 +391,9 @@ def main(args, ds_init):
         st_adapter=args.st_adapter,
         # Ours related
         ours=args.ours,
-        ours_num=args.ours_num
+        ours_num=args.ours_num,
+        ours_inner_dim=args.ours_inner_dim,
+        ours_attn_dim=args.ours_attn_dim
     )
 
     if 'deit' in args.model:
