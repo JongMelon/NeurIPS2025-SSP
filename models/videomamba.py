@@ -9,7 +9,7 @@ from torch import Tensor
 from typing import Optional
 import torch.utils.checkpoint as checkpoint
 
-from einops import rearrange
+from einops import rearrange, repeat
 from timm.models.vision_transformer import _cfg
 from timm.models import register_model
 from timm.layers import trunc_normal_
@@ -30,6 +30,11 @@ from .STOP import TemporalPrompt_3
 
 from .Ours import PromptAttention
 from .Ours import Inner_Prompt
+from .Ours import forward_ours_bi
+from .Ours import insert_cls_token
+from .Ours import remove_cls_token
+
+from .mamba_peft import forward_mamba_peft
 
 try:
     from mamba_ssm.ops.triton.layernorm import RMSNorm, layer_norm_fn, rms_norm_fn
@@ -91,7 +96,7 @@ class Block(nn.Module):
 
     def forward_features(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
-        use_checkpoint=False
+        use_checkpoint=False, forward_prompt=None, backward_prompt=None
     ):
         r"""Pass the input through the encoder layer.
 
@@ -118,18 +123,31 @@ class Block(nn.Module):
         if use_checkpoint:
             hidden_states = checkpoint.checkpoint(self.mixer, hidden_states, inference_params)
         else:
-            hidden_states = self.mixer(hidden_states, inference_params=inference_params)
+            if self.tuning_config.ours and self.tuning_config.ours_bi:
+                hidden_states, sample, sample_bi = self.mixer(hidden_states, forward_prompt=forward_prompt,
+                                                    backward_prompt=backward_prompt, inference_params=inference_params)
+            else:
+                hidden_states = self.mixer(hidden_states, inference_params=inference_params)
 
-        return hidden_states, residual
+        if self.tuning_config.ours and self.tuning_config.ours_bi:
+            return hidden_states, residual, sample, sample_bi
+        else:
+            return hidden_states, residual
 
     def forward(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
-        use_checkpoint=False, t_dim=8, token_position=1
+        use_checkpoint=False, t_dim=8, token_position=1, forward_prompt=None, backward_prompt=None
     ):
         if not self.tuning_config.joint_adapt:
-            hidden_states, residual = self.forward_features(
-                hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint
-            )
+            if self.tuning_config.ours and self.tuning_config.ours_bi:
+                hidden_states, residual, sample, sample_bi = self.forward_features(
+                    hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint,
+                    forward_prompt=forward_prompt, backward_prompt=backward_prompt
+                )
+            else:
+                hidden_states, residual = self.forward_features(
+                    hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint
+                )
             if self.tuning_config.ffn_adapt:
                 hidden_states = self.adaptmlp(hidden_states, add_residual=True)
             elif self.tuning_config.st_adapter and self.st_adapter is not None:
@@ -163,7 +181,10 @@ class Block(nn.Module):
             # MLP-Adapter
             hidden_states = self.MLP_Adapter(hidden_states, add_residual=True)
 
-        return hidden_states, residual
+        if self.tuning_config.ours and self.tuning_config.ours_bi:
+            return hidden_states, residual, sample, sample_bi
+        else:
+            return hidden_states, residual
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
         return self.mixer.allocate_inference_cache(batch_size, max_seqlen, dtype=dtype, **kwargs)
@@ -268,7 +289,7 @@ class PatchEmbed(nn.Module):
     def forward(self, x):
         x = self.proj(x)
         return x
-    
+
 
 class VisionMamba(nn.Module):
     def __init__(
@@ -432,6 +453,23 @@ class VisionMamba(nn.Module):
                 ]
             )
 
+            if self.tuning_config.ours_bi:
+                for layer in self.layers:
+                    raw_bound_method = forward_ours_bi.__get__(layer.mixer, type(layer.mixer))
+                    bound_forward = partial(
+                        raw_bound_method,
+                        T=num_frames,
+                        ours_num=self.tuning_config.ours_num
+                    )
+                    layer.mixer.forward = bound_forward
+
+            '''self.prompt_attentions_bi = nn.ModuleList(
+                [
+                    PromptAttention(dim=embed_dim, hidden_dim=self.tuning_config.ours_attn_dim) for _ in range(self.tuning_config.ours_num)
+                ]
+            )'''
+        elif self.tuning_config.addi_scan:
+            self.init_addi_scan()
 
     def init_vpt(self, depth):
         assert self.tuning_config.vpt_num > 0, self.tuning_config.vpt_num
@@ -455,7 +493,8 @@ class VisionMamba(nn.Module):
     def init_svp(self, depth):
         self.prompt_dropout = nn.Dropout(self.tuning_config.svp_drop)
 
-        shared_cnt = depth // self.tuning_config.svp_shared_layers
+        svp_shared_layers = self.tuning_config.svp_shared_layers if self.tuning_config.svp_shared_layers <= depth else depth
+        shared_cnt = depth // svp_shared_layers
         self.prompt_scale = nn.Parameter(torch.zeros([depth, self.embed_dim]))
         self.prompt_shared_scale = nn.Parameter(torch.zeros([shared_cnt, self.embed_dim]))
         self.prompt_generator_shared = nn.ModuleList(
@@ -478,7 +517,8 @@ class VisionMamba(nn.Module):
 
         result = hidden_states.clone()
 
-        shared_idx = current_depth // self.tuning_config.svp_shared_layers
+        svp_shared_layers = self.tuning_config.svp_shared_layers if self.tuning_config.svp_shared_layers <= self.depth else self.depth
+        shared_idx = current_depth // svp_shared_layers
         shared_prompt = self.prompt_dropout(
             self.prompt_generator_shared[shared_idx](hidden_states[:, :token_position, :])) * self.prompt_shared_scale[shared_idx]
 
@@ -491,6 +531,39 @@ class VisionMamba(nn.Module):
         result[:, token_position + 1:, :] = hidden_states[:, token_position + 1:, :] + tail_prompt + shared_prompt
 
         return result
+
+    def init_addi_scan(self):
+        for layer in self.layers:
+            d_state = layer.mixer.d_state
+            d_inner = layer.mixer.d_inner
+            device = layer.mixer.A_log.device
+            dtype= layer.mixer.A_log.dtype
+            
+            A_scan_addi_log= repeat(layer.mixer.A_log.data[:, 0], "d -> d n",
+                n=self.tuning_config.addi_scan_num,
+            ).contiguous()
+   
+            layer.mixer.A_log_scan_addi = nn.Parameter(A_scan_addi_log)
+            layer.mixer.A_log_scan_addi._no_weight_decay = True
+            layer.mixer.x_proj_scan_addi = nn.Linear(
+                d_inner, self.tuning_config.addi_scan_num * 2, bias=False, dtype=dtype, device=device
+            )
+
+            A_b_scan_addi_log= repeat(layer.mixer.A_b_log.data[:, 0], "d -> d n",
+                n=self.tuning_config.addi_scan_num,
+            ).contiguous()
+
+            layer.mixer.A_b_log_scan_addi = nn.Parameter(A_b_scan_addi_log)
+            layer.mixer.A_b_log_scan_addi._no_weight_decay = True,
+            layer.mixer.x_proj_b_scan_addi = nn.Linear(
+                d_inner, self.tuning_config.addi_scan_num * 2, bias=False, dtype=dtype, device=device
+            )
+
+            layer.mixer.scan_addition_num=self.tuning_config.addi_scan_num
+
+            bound_method = forward_mamba_peft.__get__(layer.mixer, type(layer.mixer))
+            layer.mixer.forward = bound_method
+
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
         return {
@@ -553,16 +626,33 @@ class VisionMamba(nn.Module):
         x = rearrange(x, '(b n) t m -> b (t n) m', b=B, t=T)
 
         if self.tuning_config.ours:
-            x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
-            zeros = torch.zeros((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
-            x_expanded = torch.cat((x_reshaped, zeros), dim=2) # B T (N + ours_num) D
-            x = rearrange(x_expanded, 'b t n d -> b (t n) d')
+            if self.tuning_config.ours_bi:
+                #x_expanded = torch.cat((zeros, x_reshaped, zeros), dim=2) # B T (N + ours_num * 2) D
+                sample = None
+                sample_bi = None
+                forward_prompt = torch.zeros(B, T, self.tuning_config.ours_num, self.embed_dim, device=x.device, dtype=x.dtype)
+                backward_prompt = torch.zeros(B, T, self.tuning_config.ours_num, self.embed_dim, device=x.device, dtype=x.dtype)
+            else:
+                x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
+                zeros = torch.zeros((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
+                #zeros = torch.ones((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
+                x_expanded = torch.cat((x_reshaped, zeros), dim=2) # B T (N + ours_num) D
+                #padding = x_reshaped[:, :, -1:, :].expand(-1, -1, self.tuning_config.ours_num, -1)
+                #x_expanded = torch.cat((x_reshaped, padding), dim=2) # B T (N + ours_num) D
+                x = rearrange(x_expanded, 'b t n d -> b (t n) d')
 
-        x = torch.cat((cls_tokens, x), dim=1)
 
-        x = self.pos_drop(x)
+        '''split_idx = N // 2
+        part1 = x_reshaped[:, :, : split_idx, :]
+        part2 = x_reshaped[:, :, split_idx :, :]
+        x_expanded = torch.cat([part1, zeros, part2], dim=2)'''
 
         token_position = 1
+        #x = insert_cls_token(x, cls_tokens, token_position)
+        x = torch.cat((cls_tokens, x), dim=1)
+        #x = torch.cat((x, cls_tokens), dim=1)
+
+        x = self.pos_drop(x)
 
         # mamba impl
         residual = None
@@ -585,14 +675,32 @@ class VisionMamba(nn.Module):
                     residual = torch.cat([self.FT(deep_prompt_fourier_emb), deep_prompt_emb, residual], dim=1)
             elif self.tuning_config.ours:
                 last_tokens = hidden_states[:, 1:, :]
+                #cls, last_tokens = remove_cls_token(hidden_states, token_position)
+                #last_tokens = hidden_states[:, :-1, :]
                 last_tokens = rearrange(last_tokens, 'b (t n) d -> b t n d', t=T)
 
+                #_, hidden_reshaped = remove_cls_token(hidden_states, token_position)
+                #hidden_reshaped = hidden_states[:, :-1, :]
+                #hidden_reshaped = rearrange(hidden_reshaped, 'b (t n) d -> b t n d', t=T)
                 hidden_reshaped = rearrange(hidden_states[:, 1:, :], 'b (t n) d -> b t n d', t=T)
 
-                feature_maps, inters = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+                '''hidden_part1 = hidden_reshaped[:, :, : split_idx, :]
+                hidden_part2 = hidden_reshaped[:, :, split_idx + self.tuning_config.ours_num :, :]
+                feature_maps, inters = self.inner_prompt(torch.cat((hidden_part1, hidden_part2), dim=2)) # B T N D
+                '''
+
+                if self.tuning_config.ours_bi:
+                    feature_maps, inters = self.inner_prompt(hidden_reshaped)
+                else:
+                    feature_maps, inters = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
+                #hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + self.inner_prompts[idx // 16](hidden_reshaped[:, :, 0 : N, :])
 
                 if idx > 0:
-                    orig_last_tokens = last_tokens[:, :, N - 1, :].clone() # B T D
+                    if not self.tuning_config.ours_bi:
+                        sampled_tokens = last_tokens[:, :, N - 1, :].clone() # B T D
+                    else:
+                        sampled_tokens = sample
+                    #sampled_tokens = last_tokens[:, :, split_idx - 1, :].clone() # B T D
 
                     with torch.no_grad():
                         distributions = F.softmax(feature_maps.detach(), dim=-1) # [B, T, N, D]
@@ -603,26 +711,56 @@ class VisionMamba(nn.Module):
                     importance_weights = importance_weights.detach()
 
                     scaling_factor = self.dynamic_scales[idx - 1] * importance_weights.unsqueeze(-1)
-                    weighted_tokens = orig_last_tokens * (1 + scaling_factor)
+                    weighted_tokens = sampled_tokens * (1 + scaling_factor)
+                    if self.tuning_config.no_es:
+                        weighted_tokens = sampled_tokens
+                    if self.tuning_config.no_sv:
+                        inters = 1
+                    if self.tuning_config.ours_bi:
+                        weighted_tokens_bi = sample_bi * (1 + scaling_factor)
 
                     for i in range(self.tuning_config.ours_num):
-                        hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens) * inters
+                        #hidden_reshaped[:, :, split_idx + i, :] = self.prompt_attentions[i](weighted_tokens) * inters
+                        if not self.tuning_config.ours_bi:
+                            #hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = weighted_tokens + self.prompt_attentions[i](weighted_tokens) * inters
+                            hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens) * inters
+                        else:
+                            #hidden_reshaped[:, :, i, :] = self.prompt_attentions[i](weighted_tokens_bi) * inters
+                            forward_prompt[:, :, i, :] = self.prompt_attentions[i](weighted_tokens) * inters
+                            backward_prompt[:, :, i, :] = self.prompt_attentions[i](weighted_tokens_bi) * inters
 
-                hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
+                if not self.tuning_config.ours_bi:
+                    hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
+                else:
+                    hidden_reshaped = hidden_reshaped + feature_maps
 
                 hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
                 hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
+                #hidden_states = insert_cls_token(hidden_flat, cls, token_position)
+                #hidden_states = torch.cat([hidden_flat, hidden_states[:, -1:, :]], dim=1)
 
 
             if self.use_checkpoint and idx < self.checkpoint_num:
-                hidden_states, residual = layer(
-                    hidden_states, residual, inference_params=inference_params,
-                    use_checkpoint=True, t_dim=T
-                )
+                if self.tuning_config.ours and self.tuning_config.ours_bi:
+                    hidden_states, residual, sample, sample_bi = layer(
+                        hidden_states, residual, inference_params=inference_params,
+                        use_checkpoint=True, t_dim=T, forward_prompt=forward_prompt, backward_prompt=backward_prompt
+                    )
+                else:
+                    hidden_states, residual = layer(
+                        hidden_states, residual, inference_params=inference_params,
+                        use_checkpoint=True, t_dim=T
+                    )
             else:
-                hidden_states, residual = layer(
-                    hidden_states, residual, inference_params=inference_params, t_dim=T
-                )
+                if self.tuning_config.ours and self.tuning_config.ours_bi:
+                    hidden_states, residual, sample, sample_bi = layer(
+                        hidden_states, residual, inference_params=inference_params, t_dim=T,
+                        forward_prompt=forward_prompt, backward_prompt=backward_prompt
+                    )
+                else:
+                    hidden_states, residual = layer(
+                        hidden_states, residual, inference_params=inference_params, t_dim=T
+                    )
 
             if self.tuning_config.vpt_on:
                 hidden_states = hidden_states[:, self.tuning_config.vpt_num:, :]
@@ -655,6 +793,8 @@ class VisionMamba(nn.Module):
 
         # return only cls token
         return hidden_states[:, 0, :]
+        #return hidden_states[:, token_position, :]
+        #return hidden_states[:, -1, :]
 
     def forward(self, x, inference_params=None):
         x = self.forward_features(x, inference_params)

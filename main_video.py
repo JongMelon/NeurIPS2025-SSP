@@ -239,9 +239,15 @@ def get_args():
     parser.add_argument('--st_adapter', default=False, action='store_true', help='whether activate ST Adapter')
 
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
+    parser.add_argument('--ours_bi', default=False, action='store_true', help='whether use our method with bi-directional scanning')
     parser.add_argument('--ours_num', default=3, type=int, help='number of our attention blocks')
     parser.add_argument('--ours_inner_dim', default=384, type=int, help='dim of our inner blocks')
     parser.add_argument('--ours_attn_dim', default=256, type=int, help='dim of our attention blocks')
+    parser.add_argument('--no_es', default=False, action='store_true', help='ablation')
+    parser.add_argument('--no_sv', default=False, action='store_true', help='ablation')
+
+    parser.add_argument('--addi_scan', default=False, action='store_true', help='whether use addi-scan')
+    parser.add_argument('--addiscan_num', default=6, type=int, help='number of addi-scan blocks')
 
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
@@ -389,11 +395,17 @@ def main(args, ds_init):
         stop_on=args.stop,
         # ST Adapter related
         st_adapter=args.st_adapter,
+        # Addi-scan related
+        addi_scan=args.addi_scan,
+        addi_scan_num=args.addiscan_num,
         # Ours related
         ours=args.ours,
+        ours_bi=args.ours_bi,
         ours_num=args.ours_num,
         ours_inner_dim=args.ours_inner_dim,
-        ours_attn_dim=args.ours_attn_dim
+        ours_attn_dim=args.ours_attn_dim,
+        no_es=args.no_es,
+        no_sv=args.no_sv
     )
 
     if 'deit' in args.model:
@@ -624,7 +636,7 @@ def main(args, ds_init):
             if args.output_dir and utils.is_main_process():
                 with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                     f.write(json.dumps(log_stats) + "\n")
-        
+
         if args.distributed:
             try:
                 torch.distributed.destroy_process_group()
@@ -632,7 +644,7 @@ def main(args, ds_init):
             except Exception as e:
                 print(f"Failed to destroy process group: {e}")
         exit(0)
-        
+
 
     print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
