@@ -238,6 +238,10 @@ def get_args():
 
     parser.add_argument('--st_adapter', default=False, action='store_true', help='whether activate ST Adapter')
 
+    parser.add_argument('--dgl', default=False, action='store_true', help='whether activate dgl')
+
+    parser.add_argument('--linear', default=False, action='store_true', help='whether use linear probing')
+
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
     parser.add_argument('--ours_bi', default=False, action='store_true', help='whether use our method with bi-directional scanning')
     parser.add_argument('--ours_num', default=3, type=int, help='number of our attention blocks')
@@ -398,6 +402,8 @@ def main(args, ds_init):
         # Addi-scan related
         addi_scan=args.addi_scan,
         addi_scan_num=args.addiscan_num,
+        # DGL related
+        dgl=args.dgl,
         # Ours related
         ours=args.ours,
         ours_bi=args.ours_bi,

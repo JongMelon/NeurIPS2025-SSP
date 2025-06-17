@@ -96,7 +96,7 @@ class Block(nn.Module):
 
     def forward_features(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
-        use_checkpoint=False, forward_prompt=None, backward_prompt=None
+        use_checkpoint=False
     ):
         r"""Pass the input through the encoder layer.
 
@@ -124,8 +124,7 @@ class Block(nn.Module):
             hidden_states = checkpoint.checkpoint(self.mixer, hidden_states, inference_params)
         else:
             if self.tuning_config.ours and self.tuning_config.ours_bi:
-                hidden_states, sample, sample_bi = self.mixer(hidden_states, forward_prompt=forward_prompt,
-                                                    backward_prompt=backward_prompt, inference_params=inference_params)
+                hidden_states, sample, sample_bi = self.mixer(hidden_states, inference_params=inference_params)
             else:
                 hidden_states = self.mixer(hidden_states, inference_params=inference_params)
 
@@ -136,13 +135,12 @@ class Block(nn.Module):
 
     def forward(
         self, hidden_states: Tensor, residual: Optional[Tensor] = None, inference_params=None,
-        use_checkpoint=False, t_dim=8, token_position=1, forward_prompt=None, backward_prompt=None
+        use_checkpoint=False, t_dim=8, token_position=1
     ):
         if not self.tuning_config.joint_adapt:
             if self.tuning_config.ours and self.tuning_config.ours_bi:
                 hidden_states, residual, sample, sample_bi = self.forward_features(
-                    hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint,
-                    forward_prompt=forward_prompt, backward_prompt=backward_prompt
+                    hidden_states, residual=residual, inference_params=inference_params, use_checkpoint=use_checkpoint
                 )
             else:
                 hidden_states, residual = self.forward_features(
@@ -423,6 +421,8 @@ class VisionMamba(nn.Module):
             self.init_svp(self.depth)
         elif self.tuning_config.vpt_on:
             self.init_vpt(self.depth)
+        elif self.tuning_config.dgl:
+            self.init_dgl(self.depth, num_frames=num_frames)
         elif self.tuning_config.vfpt_on:
             self.init_vfpt(self.depth)
         elif self.tuning_config.stop_on:
@@ -480,6 +480,18 @@ class VisionMamba(nn.Module):
         for eee in self.vpt_embeddings:
             torch.nn.init.xavier_uniform_(eee.data)
 
+    def init_dgl(self, depth, num_frames=8):
+        # properly registered
+        self.dgl_embeddings = nn.ParameterList(  # batch, num_prompt, embed_dim
+            [nn.Parameter(torch.empty(1, 80, self.embed_dim)) for _ in
+                range(depth)])
+        for eee in self.dgl_embeddings:
+            torch.nn.init.xavier_uniform_(eee.data)
+
+        self.dgl_inter_params = nn.Parameter(torch.empty(1, num_frames, 8, self.embed_dim))
+        torch.nn.init.xavier_uniform_(self.dgl_inter_params.data)
+
+
     def init_vfpt(self, depth):
         assert self.tuning_config.vfpt_p_num > 0 and self.tuning_config.vfpt_p_num >= self.tuning_config.vfpt_f_num
         # properly registered
@@ -527,8 +539,8 @@ class VisionMamba(nn.Module):
         result[:, :token_position, :] = hidden_states[:, :token_position, :] + head_prompt + shared_prompt
 
         tail_prompt = self.prompt_dropout(
-            self.prompt_generator[current_depth](hidden_states[:, token_position + 1:, :])) * self.prompt_scale[current_depth]
-        result[:, token_position + 1:, :] = hidden_states[:, token_position + 1:, :] + tail_prompt + shared_prompt
+            self.prompt_generator[current_depth](hidden_states[:, token_position:, :])) * self.prompt_scale[current_depth]
+        result[:, token_position:, :] = hidden_states[:, token_position:, :] + tail_prompt + shared_prompt
 
         return result
 
@@ -630,22 +642,26 @@ class VisionMamba(nn.Module):
                 #x_expanded = torch.cat((zeros, x_reshaped, zeros), dim=2) # B T (N + ours_num * 2) D
                 sample = None
                 sample_bi = None
-                forward_prompt = torch.zeros(B, T, self.tuning_config.ours_num, self.embed_dim, device=x.device, dtype=x.dtype)
-                backward_prompt = torch.zeros(B, T, self.tuning_config.ours_num, self.embed_dim, device=x.device, dtype=x.dtype)
+                x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
+                forward_ones = torch.ones((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
+                backward_ones = torch.ones((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
+                x_expanded = torch.cat((backward_ones, x_reshaped, forward_ones), dim=2) # B T (N + ours_num * 2) D
+                x = rearrange(x_expanded, 'b t n d -> b (t n) d')
             else:
                 x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
                 zeros = torch.zeros((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
-                #zeros = torch.ones((1, x_reshaped.shape[1], self.tuning_config.ours_num, x_reshaped.shape[3]), dtype=x_reshaped.dtype, device=x_reshaped.device).expand(B, -1, -1, -1)
                 x_expanded = torch.cat((x_reshaped, zeros), dim=2) # B T (N + ours_num) D
-                #padding = x_reshaped[:, :, -1:, :].expand(-1, -1, self.tuning_config.ours_num, -1)
-                #x_expanded = torch.cat((x_reshaped, padding), dim=2) # B T (N + ours_num) D
                 x = rearrange(x_expanded, 'b t n d -> b (t n) d')
+                '''split_idx = N // 2
+                part1 = x_reshaped[:, :, : split_idx, :]
+                part2 = x_reshaped[:, :, split_idx :, :]
+                x_expanded = torch.cat([part1, zeros, part2], dim=2)'''
 
-
-        '''split_idx = N // 2
-        part1 = x_reshaped[:, :, : split_idx, :]
-        part2 = x_reshaped[:, :, split_idx :, :]
-        x_expanded = torch.cat([part1, zeros, part2], dim=2)'''
+        elif self.tuning_config.dgl:
+            dgl_inters = self.dgl_inter_params.expand(B, -1, -1, -1)
+            x_reshaped = rearrange(x, 'b (t n) d -> b t n d', t=T, n=N)
+            x_expanded = torch.cat((x_reshaped, dgl_inters), dim=2) # B T (N + 8) D
+            x = rearrange(x_expanded, 'b t n d -> b (t n) d')
 
         token_position = 1
         #x = insert_cls_token(x, cls_tokens, token_position)
@@ -666,6 +682,11 @@ class VisionMamba(nn.Module):
                 hidden_states = torch.cat([vpt_eee, hidden_states], dim=1)
                 if residual is not None:
                     residual = torch.cat([vpt_eee, residual], dim=1)
+            elif self.tuning_config.dgl:
+                dgl_eee = self.dgl_embeddings[idx].expand(B, -1, -1)
+                hidden_states = torch.cat([dgl_eee, hidden_states], dim=1)
+                if residual is not None:
+                    residual = torch.cat([dgl_eee, residual], dim=1)
             elif self.tuning_config.vfpt_on:
                 if self.tuning_config.vfpt_f_num !=  self.tuning_config.vfpt_p_num:
                     deep_prompt_emb = (self.vfpt_embeddings[idx].expand(B, -1, -1))[:, self.tuning_config.vfpt_f_num:, :]
@@ -690,7 +711,7 @@ class VisionMamba(nn.Module):
                 '''
 
                 if self.tuning_config.ours_bi:
-                    feature_maps, inters = self.inner_prompt(hidden_reshaped)
+                    feature_maps, inters = self.inner_prompt(hidden_reshaped[:, :, self.tuning_config.ours_num : self.tuning_config.ours_num + N, :])
                 else:
                     feature_maps, inters = self.inner_prompt(hidden_reshaped[:, :, 0 : N, :])
                 #hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + self.inner_prompts[idx // 16](hidden_reshaped[:, :, 0 : N, :])
@@ -721,18 +742,22 @@ class VisionMamba(nn.Module):
 
                     for i in range(self.tuning_config.ours_num):
                         #hidden_reshaped[:, :, split_idx + i, :] = self.prompt_attentions[i](weighted_tokens) * inters
-                        if not self.tuning_config.ours_bi:
                             #hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = weighted_tokens + self.prompt_attentions[i](weighted_tokens) * inters
-                            hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens) * inters
-                        else:
-                            #hidden_reshaped[:, :, i, :] = self.prompt_attentions[i](weighted_tokens_bi) * inters
-                            forward_prompt[:, :, i, :] = self.prompt_attentions[i](weighted_tokens) * inters
-                            backward_prompt[:, :, i, :] = self.prompt_attentions[i](weighted_tokens_bi) * inters
+                        hidden_reshaped[:, :, -(self.tuning_config.ours_num-i), :] = self.prompt_attentions[i](weighted_tokens) * inters
+                        if self.tuning_config.ours_bi:
+                            hidden_reshaped[:, :, i, :] = self.prompt_attentions[i](weighted_tokens_bi) * inters
 
                 if not self.tuning_config.ours_bi:
                     hidden_reshaped[:, :, 0 : N, :] = hidden_reshaped[:, :, 0 : N, :] + feature_maps
                 else:
-                    hidden_reshaped = hidden_reshaped + feature_maps
+                    hidden_reshaped[:, :, self.tuning_config.ours_num : self.tuning_config.ours_num + N, :] = hidden_reshaped[:, :, self.tuning_config.ours_num : self.tuning_config.ours_num + N, :] + feature_maps
+
+
+                '''hidden_part1 = hidden_reshaped[:, :, : split_idx, :]
+                hidden_part2 = hidden_reshaped[:, :, split_idx + self.tuning_config.ours_num :, :]
+                hidden_prompted = torch.cat((hidden_part1, hidden_part2), dim=2) + feature_maps
+                hidden_reshaped[:, :, : split_idx, :] = hidden_prompted[:, :, : split_idx, :]
+                hidden_reshaped[:, :, split_idx + self.tuning_config.ours_num :, :] = hidden_prompted[:, :, split_idx :, :]'''
 
                 hidden_flat = rearrange(hidden_reshaped, 'b t n d -> b (t n) d')
                 hidden_states = torch.cat([hidden_states[:, :1, :], hidden_flat], dim=1)
@@ -744,7 +769,7 @@ class VisionMamba(nn.Module):
                 if self.tuning_config.ours and self.tuning_config.ours_bi:
                     hidden_states, residual, sample, sample_bi = layer(
                         hidden_states, residual, inference_params=inference_params,
-                        use_checkpoint=True, t_dim=T, forward_prompt=forward_prompt, backward_prompt=backward_prompt
+                        use_checkpoint=True, t_dim=T
                     )
                 else:
                     hidden_states, residual = layer(
@@ -754,8 +779,7 @@ class VisionMamba(nn.Module):
             else:
                 if self.tuning_config.ours and self.tuning_config.ours_bi:
                     hidden_states, residual, sample, sample_bi = layer(
-                        hidden_states, residual, inference_params=inference_params, t_dim=T,
-                        forward_prompt=forward_prompt, backward_prompt=backward_prompt
+                        hidden_states, residual, inference_params=inference_params, t_dim=T
                     )
                 else:
                     hidden_states, residual = layer(
@@ -766,6 +790,10 @@ class VisionMamba(nn.Module):
                 hidden_states = hidden_states[:, self.tuning_config.vpt_num:, :]
                 if residual is not None:
                     residual = residual[:, self.tuning_config.vpt_num:, :]
+            elif self.tuning_config.dgl:
+                hidden_states = hidden_states[:, 80:, :]
+                if residual is not None:
+                    residual = residual[:, 80:, :]
             elif self.tuning_config.vfpt_on:
                 hidden_states = hidden_states[:, self.tuning_config.vfpt_p_num:, :]
                 if residual is not None:

@@ -24,7 +24,7 @@ class InterPrompt(nn.Module):
 
         nn.init.constant_(self.convs.weight, 0.)
         nn.init.constant_(self.convs.bias, 0.)
-        nn.init.constant_(self.heads.weight, 0.)
+        nn.init.xavier_normal_(self.heads.weight)
         nn.init.constant_(self.heads.bias, 0.)
 
 
@@ -77,7 +77,7 @@ class Inner_Prompt(nn.Module):
         cudnn_enabled = torch.backends.cudnn.enabled
         torch.backends.cudnn.enabled = cudnn_enabled and DWCONV3D_DISABLE_CUDNN
         x = self.conv(x) # (B, Ca, T, H, W)
-        inter_prompt = self.inter(x)
+        inter_prompt = self.inter(x.detach())
         torch.backends.cudnn.enabled = cudnn_enabled
 
         x = x.permute(0, 2, 3, 4, 1).contiguous().view(B, TL, Ca) # (B T H W Ca) -> (B TL Ca)
@@ -111,7 +111,7 @@ class PromptAttention(nn.Module):
         return scaled_output
 
 
-def forward_ours_bi(self, hidden_states, forward_prompt, backward_prompt, inference_params=None, T=1, ours_num=3):
+def forward_ours_bi(self, hidden_states, inference_params=None, T=1, ours_num=3):
         """
         hidden_states: (B, L, D)
         Returns: same shape as hidden_states
@@ -126,34 +126,15 @@ def forward_ours_bi(self, hidden_states, forward_prompt, backward_prompt, infere
                 out, _, _ = self.step(hidden_states, conv_state, ssm_state)
                 return out
 
-        cls_token = hidden_states[:, 0 : 1, :]  # (B, 1, D)
-        hidden_states = rearrange(hidden_states[:, 1 : , :], "b (t n) d -> b t n d", t=T)  # (B, T, N, D)
-        h_f = torch.cat([backward_prompt, hidden_states, forward_prompt], dim=2)  # (B, T, N + 2 * ours_num, D)
-        h_b = torch.cat([backward_prompt, hidden_states, forward_prompt], dim=2)  # (B, T, N + 2 * ours_num, D)
-        h_f = rearrange(h_f, "b t n d -> b (t n) d")  # (B, T * (N + 2 * ours_num), D)
-        h_b = rearrange(h_b, "b t n d -> b (t n) d")  # (B, T * (N + 2 * ours_num), D)
-        h_f = torch.cat([cls_token, h_f], dim=1)  # (B, 1 + T * (N + 2 * ours_num), D)
-        h_b = torch.cat([cls_token, h_b], dim=1)  # (B, 1 + T * (N + 2 * ours_num), D)
-
-        seqlen = h_f.shape[1]  # (B, 1 + T * (N + ours_num), D)
-
         # We do matmul and transpose BLH -> HBL at the same time
         # NOTE: same as in_proj(hidden_states) but memory-efficient with the following operations
-        xz_f = rearrange(
-            self.in_proj.weight @ rearrange(h_f, "b l d -> d (b l)"),
+        xz = rearrange(
+            self.in_proj.weight @ rearrange(hidden_states, "b l d -> d (b l)"),
             "d (b l) -> b d l",
             l=seqlen,
         )
         if self.in_proj.bias is not None:
-            xz_f = xz_f + rearrange(self.in_proj.bias.to(dtype=xz_f.dtype), "d -> d 1")
-
-        xz_b = rearrange(
-            self.in_proj.weight @ rearrange(h_b, "b l d -> d (b l)"),
-            "d (b l) -> b d l",
-            l=seqlen,
-        )
-        if self.in_proj.bias is not None:
-            xz_b = xz_b + rearrange(self.in_proj.bias.to(dtype=xz_b.dtype), "d -> d 1")
+            xz = xz + rearrange(self.in_proj.bias.to(dtype=xz.dtype), "d -> d 1")
 
         A = -torch.exp(self.A_log.float())  # (d_inner, d_state)
         # In the backward pass we write dx and dz next to each other to avoid torch.cat
@@ -161,7 +142,7 @@ def forward_ours_bi(self, hidden_states, forward_prompt, backward_prompt, infere
             if self.bimamba:
                 A_b = -torch.exp(self.A_b_log.float())
                 out = mamba_inner_fn_no_out_proj(
-                    xz_f,
+                    xz,
                     self.conv1d.weight,
                     self.conv1d.bias,
                     self.x_proj.weight,
@@ -174,7 +155,7 @@ def forward_ours_bi(self, hidden_states, forward_prompt, backward_prompt, infere
                     delta_softplus=True,
                 )
                 out_b = mamba_inner_fn_no_out_proj(
-                    xz_b.flip([-1]),
+                    xz.flip([-1]),
                     self.conv1d_b.weight,
                     self.conv1d_b.bias,
                     self.x_proj_b.weight,
@@ -190,27 +171,15 @@ def forward_ours_bi(self, hidden_states, forward_prompt, backward_prompt, infere
                 out_sampled = rearrange(out, "b d l -> b l d")
                 out_sampled_b = rearrange(out_b, "b d l -> b l d")
 
-                # remove the cls token and reshape to (B, T, L, D)
-
-                forward_cls = out_sampled[:, 0 : 1, :]
-                backward_cls = out_sampled_b[:, -1 : , :]
-
                 out_sampled = rearrange(out_sampled[:, 1 : ], "b (t n) d -> b t n d", t=T)
                 out_sampled_b = rearrange(out_sampled_b[:, : -1 ], "b (t n) d -> b t n d", t=T)
-
-                out = out_sampled[:, :, : -ours_num, :]
-                out_b = out_sampled_b[:, :, : -ours_num, :]
-                out = rearrange(out, "b t n d -> b (t n) d")
-                out_b = rearrange(out_b, "b t n d -> b (t n) d")
-                out = torch.cat([forward_cls, out], dim=1)
-                out_b = torch.cat([out_b, backward_cls], dim=1)
 
                 # sample token
                 out_sampled = F.linear(out_sampled[:, :, -ours_num - 1, :], self.out_proj.weight, self.out_proj.bias)
                 out_sampled_b = F.linear(out_sampled_b[:, :, -ours_num - 1, :], self.out_proj.weight, self.out_proj.bias)
                 out_sampled_b = torch.flip(out_sampled_b, dims=(1,))
 
-                out = F.linear(out + out_b.flip([1]), self.out_proj.weight, self.out_proj.bias)
+                out = F.linear(rearrange(out + out_b.flip([-1]), "b d l -> b l d"), self.out_proj.weight, self.out_proj.bias)
             else:
                 raise NotImplementedError("Ours path is not implemented for non-bimamba")
         else:
