@@ -172,13 +172,12 @@ def get_args():
         ], type=str, help='dataset')
     parser.add_argument('--output_dir', default='',
                         help='path where to save, empty for no saving')
-    parser.add_argument('--error_dir', default='',
-                        help='path where to save error samples, empty for no saving')
     parser.add_argument('--log_dir', default=None,
                         help='path where to tensorboard log')
     parser.add_argument('--device', default='cuda',
                         help='device to use for training / testing')
     parser.add_argument('--seed', default=0, type=int)
+    parser.add_argument('--fix_seed', default=False, action='store_true', help='fix seed for multi-GPU training')
     parser.add_argument('--resume', default='',
                         help='resume from checkpoint')
     parser.add_argument('--auto_resume', action='store_true')
@@ -216,42 +215,13 @@ def get_args():
     parser.add_argument('--enable_deepspeed', action='store_true', default=False)
     parser.add_argument('--bf16', default=False, action='store_true')
 
-    # AdaptFormer related parameters
-    parser.add_argument('--ffn_adapt', default=False, action='store_true', help='whether activate FFN Adapter')
-    parser.add_argument('--ffn_num', default=64, type=int, help='bottleneck middle dimension')
-    parser.add_argument('--ffn_drop', default=0.0, type=float, help='dropout rate in FFN Adapter')
-
-    parser.add_argument('--vpt', default=False, action='store_true', help='whether activate VPT')
-    parser.add_argument('--vpt_num', default=1, type=int, help='number of VPT prompts')
-
-    parser.add_argument('--svp', default=False, action='store_true', help='whether activate SVP')
-    parser.add_argument('--svp_shared_layers', default=32, type=int, help='number of shared layers in SVP')
-    parser.add_argument('--svp_drop', default=0.0, type=float, help='dropout rate in SVP')
-
-    parser.add_argument('--joint_adapt', default=False, action='store_true', help='whether activate Joint Adapter')
-
-    parser.add_argument('--vfpt', default=False, action='store_true', help='whether activate VFPT')
-    parser.add_argument('--vfpt_p_num', default=80, type=int, help='number of VFPT prompts')
-    parser.add_argument('--vfpt_f_num', default=40, type=int, help='number of VFPT fourier prompts')
-
-    parser.add_argument('--stop', default=False, action='store_true', help='whether activate STOP')
-
-    parser.add_argument('--st_adapter', default=False, action='store_true', help='whether activate ST Adapter')
-
-    parser.add_argument('--dgl', default=False, action='store_true', help='whether activate dgl')
-
     parser.add_argument('--linear', default=False, action='store_true', help='whether use linear probing')
 
     parser.add_argument('--ours', default=False, action='store_true', help='whether use our method')
-    parser.add_argument('--ours_bi', default=False, action='store_true', help='whether use our method with bi-directional scanning')
     parser.add_argument('--ours_num', default=3, type=int, help='number of our attention blocks')
     parser.add_argument('--ours_inner_dim', default=384, type=int, help='dim of our inner blocks')
     parser.add_argument('--ours_attn_dim', default=256, type=int, help='dim of our attention blocks')
-    parser.add_argument('--no_es', default=False, action='store_true', help='ablation')
-    parser.add_argument('--no_sv', default=False, action='store_true', help='ablation')
 
-    parser.add_argument('--addi_scan', default=False, action='store_true', help='whether use addi-scan')
-    parser.add_argument('--addiscan_num', default=6, type=int, help='number of addi-scan blocks')
 
     parser.add_argument('--fulltune', default=False, action='store_true', help='full finetune model')
     parser.add_argument('--inception', default=False, action='store_true', help='whether use INCPETION mean and std'
@@ -285,7 +255,10 @@ def main(args, ds_init):
     device = torch.device(args.device)
 
     # fix the seed for reproducibility
-    seed = args.seed + utils.get_rank()
+    if args.fix_seed:
+        seed = args.seed
+    else:
+        seed = args.seed + utils.get_rank()
     torch.manual_seed(seed)
     np.random.seed(seed)
     # random.seed(seed)
@@ -298,7 +271,7 @@ def main(args, ds_init):
     else:
         dataset_val, _ = build_dataset(is_train=False, test_mode=False, args=args)
     dataset_test, _ = build_dataset(is_train=False, test_mode=True, args=args)
-    
+
 
     num_tasks = utils.get_world_size()
     global_rank = utils.get_rank()
@@ -374,44 +347,11 @@ def main(args, ds_init):
 
     # fine-tuning configs
     tuning_config = EasyDict(
-        # FFN Adapter related
-        ffn_adapt=args.ffn_adapt,
-        ffn_option="sequential",
-        ffn_adapter_layernorm_option="none",
-        ffn_adapter_init_option="lora",
-        ffn_adapter_scalar="0.1",
-        ffn_num=args.ffn_num,
-        ffn_drop=args.ffn_drop,
-        # VPT related
-        vpt_on=args.vpt,
-        vpt_num=args.vpt_num,
-        # SVP related
-        svp_on=args.svp,
-        svp_shared_layers=args.svp_shared_layers,
-        svp_drop=args.svp_drop,
-        # Joint Adapter related
-        joint_adapt=args.joint_adapt,
-        # VFPT related
-        vfpt_on=args.vfpt,
-        vfpt_p_num=args.vfpt_p_num,
-        vfpt_f_num=args.vfpt_f_num,
-        # STOP related
-        stop_on=args.stop,
-        # ST Adapter related
-        st_adapter=args.st_adapter,
-        # Addi-scan related
-        addi_scan=args.addi_scan,
-        addi_scan_num=args.addiscan_num,
-        # DGL related
-        dgl=args.dgl,
         # Ours related
         ours=args.ours,
-        ours_bi=args.ours_bi,
         ours_num=args.ours_num,
         ours_inner_dim=args.ours_inner_dim,
-        ours_attn_dim=args.ours_attn_dim,
-        no_es=args.no_es,
-        no_sv=args.no_sv
+        ours_attn_dim=args.ours_attn_dim
     )
 
     if 'deit' in args.model:
@@ -629,8 +569,7 @@ def main(args, ds_init):
         test_stats = final_test(
             data_loader_test, model, device, preds_file, amp_autocast,
             ds=args.enable_deepspeed, no_amp=args.no_amp, bf16=args.bf16,
-            maxk=5 if args.nb_classes >= 5 else 1,
-            error_dir=args.error_dir
+            maxk=5 if args.nb_classes >= 5 else 1
         )
         torch.distributed.barrier()
         if global_rank == 0:

@@ -210,7 +210,7 @@ def validation_one_epoch(data_loader, model, device, amp_autocast, ds=True, no_a
 
 
 @torch.no_grad()
-def final_test(data_loader, model, device, file, amp_autocast, ds=True, no_amp=False, bf16=False, maxk=5, error_dir=''):
+def final_test(data_loader, model, device, file, amp_autocast, ds=True, no_amp=False, bf16=False, maxk=5):
     criterion = torch.nn.CrossEntropyLoss()
 
     metric_logger = utils.MetricLogger(delimiter="  ")
@@ -252,39 +252,6 @@ def final_test(data_loader, model, device, file, amp_autocast, ds=True, no_amp=F
                                                 str(int(split_nb[i].cpu().numpy())))
             final_result.append(string)
 
-            prediction = pred[0][i].item()
-            ground_truth = target[i].item()
-
-            if prediction != ground_truth and error_dir:
-                error_info = {
-                    'id': ids[i],
-                    'pred': prediction,
-                    'target': ground_truth,
-                    'chunk_nb': int(chunk_nb[i].cpu().numpy()),
-                    'split_nb': int(split_nb[i].cpu().numpy()),
-                    'video_frames': videos[i].float().cpu()
-                }
-                error_samples.append(error_info)
-                video_frames = videos[i].float().cpu()  # [C, T, H, W]
-
-                sample_dir = os.path.join(error_dir, f"samples")
-                sample_dir = os.path.join(sample_dir, f"gt_{ground_truth}")
-                sample_dir = os.path.join(sample_dir, f"pred_{prediction}")
-                sample_dir = os.path.join(sample_dir, f"{ids[i]}")
-                if not os.path.exists(sample_dir):
-                    os.makedirs(sample_dir)
-
-                for t in range(video_frames.shape[1]):
-                    frame = video_frames[:, t, :, :]  # [C, H, W]
-
-                    try:
-                        from torchvision.transforms.functional import to_pil_image
-
-                        frame = (frame - frame.min()) / (frame.max() - frame.min() + 1e-5)
-                        frame_pil = to_pil_image(frame)
-                        frame_pil.save(os.path.join(sample_dir, f"frame_{t}.jpg"))
-                    except Exception as e:
-                        print(f"Error saving frame: {e}")
 
         acc1, acc5 = accuracy(output, target, topk=(1, maxk))
 
@@ -299,64 +266,6 @@ def final_test(data_loader, model, device, file, amp_autocast, ds=True, no_amp=F
         f.write("{}, {}\n".format(acc1, acc5))
         for line in final_result:
             f.write(line)
-
-    if error_dir:
-        error_file = os.path.join(error_dir, "error_samples.txt")
-
-        error_by_class = {}
-        error_predictions = {}
-
-        for err in error_samples:
-            true_class = err['target']
-            pred_class = err['pred']
-
-            if true_class not in error_by_class:
-                error_by_class[true_class] = 0
-                error_predictions[true_class] = {}
-
-            error_by_class[true_class] += 1
-
-            if pred_class not in error_predictions[true_class]:
-                error_predictions[true_class][pred_class] = 0
-            error_predictions[true_class][pred_class] += 1
-
-        sorted_errors = sorted(error_by_class.items(), key=lambda x: x[1], reverse=True)
-
-        with open(error_file, 'w') as f:
-            f.write(f"Total error samples: {len(error_samples)}\n\n")
-
-            f.write("=== ERROR STATISTICS BY CLASS ===\n")
-            f.write("Format: True Class, Error Count, [Predicted As: Count]\n")
-            
-            for true_class, error_count in sorted_errors:
-
-                sorted_predictions = sorted(
-                    error_predictions[true_class].items(), 
-                    key=lambda x: x[1], 
-                    reverse=True
-                )
-
-                pred_distribution = ", ".join([f"Class {pred}: {count}" for pred, count in sorted_predictions])
-
-                f.write(f"Class {true_class}: {error_count} errors ({pred_distribution})\n")
-            
-            f.write("\n=== DETAILED ERROR SAMPLES ===\n")
-            f.write("Format: ID, Prediction, Ground Truth, Chunk Number, Split Number\n")
-
-            for err in error_samples:
-                f.write(f"{err['id']}, {err['pred']}, {err['target']}, {err['chunk_nb']}, {err['split_nb']}\n")
-
-        print(f"Total error samples: {len(error_samples)}")
-        print("Top misclassified categories:")
-        for i, (true_class, error_count) in enumerate(sorted_errors[:5], 1):
-            print(f"{i}. Class {true_class}: {error_count} errors")
-
-            sorted_preds = sorted(error_predictions[true_class].items(), key=lambda x: x[1], reverse=True)
-            for j, (pred_class, count) in enumerate(sorted_preds[:3], 1):
-                print(f"   - Predicted as Class {pred_class}: {count} times")
-        
-        print(f"Error samples saved to {error_file}")
-        print(f"Error sample frames saved to {error_dir}")
 
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
