@@ -560,9 +560,9 @@ def main(args, ds_init):
 
     print("criterion = %s" % str(criterion))
 
-    utils.auto_load_model(
-        args=args, model=model, model_without_ddp=model_without_ddp,
-        optimizer=optimizer, loss_scaler=loss_scaler, model_ema=model_ema)
+    #utils.auto_load_model(
+        #args=args, model=model, model_without_ddp=model_without_ddp,
+        #optimizer=optimizer, loss_scaler=loss_scaler, model_ema=model_ema)
 
     if args.eval:
         preds_file = os.path.join(args.output_dir, str(global_rank) + '.txt')
@@ -607,14 +607,14 @@ def main(args, ds_init):
             num_training_steps_per_epoch=num_training_steps_per_epoch, update_freq=args.update_freq,
             no_amp=args.no_amp, bf16=args.bf16
         )
-        if args.output_dir and args.save_ckpt:
+        #if args.output_dir and args.save_ckpt:
             # if (epoch + 1) % args.save_ckpt_freq == 0 or epoch + 1 == args.epochs:
             #     utils.save_model(
             #         args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
             #         loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema)
-            utils.save_model(
-                args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
-                loss_scaler=loss_scaler, epoch=epoch, model_name='latest', model_ema=model_ema)
+            #utils.save_model(
+                #args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
+                #loss_scaler=loss_scaler, epoch=epoch, model_name='latest', model_ema=model_ema)
         if data_loader_val is not None:
             test_stats = validation_one_epoch(
                 data_loader_val, model, device, amp_autocast,

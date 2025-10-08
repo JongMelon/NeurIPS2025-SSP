@@ -533,15 +533,7 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
         flag = False
         if args.test_best and args.eval:
             try:
-                load_specific_model(model, model_ema, args, output_dir, model_name='best', load_optimizer_states=False)
-                flag = True
-            except Exception as e:
-                if e:
-                    print(f'Error: {e}')
-                print('No best model')
-        if not flag:
-            try:
-                load_specific_model(model, model_ema, args, output_dir, model_name='latest')
+                load_specific_model(model, model_ema, args, output_dir, model_name='latest', load_optimizer_states=False)
                 flag = True
             except Exception as e:
                 if e:
@@ -555,6 +547,14 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
                 if e:
                     print(f'Error: {e}')
                 print('No best model')
+        if not flag:
+            try:
+                load_specific_model(model, model_ema, args, output_dir, model_name='latest')
+                flag = True
+            except Exception as e:
+                if e:
+                    print(f'Error: {e}')
+                print('No latest model')
         if not flag: 
             import glob
             all_checkpoints = glob.glob(os.path.join(output_dir, 'checkpoint-*'))
