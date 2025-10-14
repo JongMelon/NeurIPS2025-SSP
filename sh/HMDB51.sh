@@ -65,8 +65,8 @@ do
     for tuning_config in "${tuning_configs[@]}"
     do
 
-        output_dir="./output/$tuning_config/$dataset/output-ViM-$tuning_config-f$num_frames"
-        log_dir="./logs/$tuning_config/$dataset/logs-ViM-$tuning_config-f$num_frames"
+        output_dir="./output/$tuning_config/$dataset/$tuning_config-f$num_frames"
+        log_dir="./logs/$tuning_config/$dataset/$tuning_config-f$num_frames"
 
         run_time_log_dir="${log_dir}/run_time_logs-ViM-$tuning_config-$dataset.log"
         mkdir -p $log_dir

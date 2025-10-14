@@ -6,7 +6,7 @@ TOTAL_NUM_GPUS=4
 PORT=$(python -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1]); s.close()')
 echo "Using port: $PORT"
 
-declare -a datasets=("HMDB51")
+declare -a datasets=("UCF101")
 
 declare -A dataset_classes
 dataset_classes["HMDB51"]=51
@@ -28,7 +28,7 @@ dataset_epochs["Breakfast"]=20
 
 declare -A dataset_lr
 dataset_lr["HMDB51"]=3e-3
-dataset_lr["UCF101"]=3e-3
+dataset_lr["UCF101"]=5e-3
 dataset_lr["SSV2"]=2e-4
 dataset_lr["Breakfast"]=1e-3
 
@@ -40,7 +40,7 @@ dataset_bs["Breakfast"]=2
 
 declare -A dataset_update_freq
 dataset_update_freq["HMDB51"]=1
-dataset_update_freq["UCF101"]=2
+dataset_update_freq["UCF101"]=1
 dataset_update_freq["SSV2"]=16
 dataset_update_freq["Breakfast"]=16
 
@@ -107,10 +107,11 @@ do
             --opt adamw \
             --opt_betas 0.9 0.999 \
             --weight_decay 0.05 \
-            --test_num_segment 8 \
+            --test_num_segment 4 \
             --test_num_crop 3 \
             --dist_eval \
             --test_best \
+            --fix_seed \
             --bf16 \
             --$tuning_config \
             --ours_num 3 \

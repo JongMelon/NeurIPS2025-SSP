@@ -172,6 +172,7 @@ cython_debug/
 
 /logs
 /output
+/output*
 /errors
 /visuals
 /checkpoints

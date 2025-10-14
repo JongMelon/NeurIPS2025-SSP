@@ -533,12 +533,12 @@ def auto_load_model(args, model, model_without_ddp, optimizer, loss_scaler, mode
         flag = False
         if args.test_best and args.eval:
             try:
-                load_specific_model(model, model_ema, args, output_dir, model_name='latest', load_optimizer_states=False)
+                load_specific_model(model, model_ema, args, output_dir, model_name='best', load_optimizer_states=False)
                 flag = True
             except Exception as e:
                 if e:
                     print(f'Error: {e}')
-                print('No latest model')
+                print('No best model')
         if not flag:
             try:
                 load_specific_model(model, model_ema, args, output_dir, model_name='best')
