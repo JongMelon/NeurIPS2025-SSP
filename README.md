@@ -1,7 +1,7 @@
 
 # [NeurIPS2025] State Space Prompting via Gathering and Spreading Spatio-Temporal Information for Video Understanding
 
-<div align="center">
+
 
 <div>
       Jiahuan Zhou<sup>1</sup>&emsp; Kai Zhu<sup>1</sup>&emsp; Zhenyu Cui<sup>1</sup>&emsp; Zichen Liu<sup>1</sup>&emsp; Xu Zou<sup>2 *</sup>&emsp; Gang Hua<sup>3</sup>
